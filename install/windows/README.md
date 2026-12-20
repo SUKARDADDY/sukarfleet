@@ -163,7 +163,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\sukarfleet
 
 `-Remove <name>` lets the account back in, `-Reapply` puts back any entry someone removed, and no
 switch at all shows the stored list and checks each entry. The list is stored in the node folder,
-and every upgrade applies it again. `SECURITY.md` explains what the entries are.
+and every upgrade applies it again. An excluded account is also blocked from the EasyTier RPC
+portal on loopback port 15888, which would otherwise print the mesh's network secret to any local
+account. On a node excluded before that block existed, run the same script with `-Reapply` to add it.
+`SECURITY.md` explains what the entries and filters are.
 
 A per-user install writes no token and asks for none. Nothing changes for it.
 
