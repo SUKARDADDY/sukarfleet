@@ -18,10 +18,11 @@
   C:\ProgramData\sukarfleet\node\excluded-accounts.json, and every later install or upgrade applies
   it again. Running -Add or -Reapply twice changes nothing the second time.
 
-  An account is refused when it is SYSTEM, LocalService, NetworkService, a service account (the
-  node's own included), Administrators or another built-in group, the account running this, or not
-  a local user. SECURITY.md, "Accounts that must not operate the node", says what the entries are
-  and why each protected folder needs its own.
+  An account is refused when it is SYSTEM, LocalService, NetworkService, a service account, the
+  account the installed node service logs on as, Administrators or another built-in group, the
+  account running this, or not a local user. If anything under the data folder cannot be listed or
+  read, the run fails and names the paths. SECURITY.md, "Accounts that must not operate the node",
+  says what the entries are and why each protected folder needs its own.
 
   -Remove takes off every Deny entry for that account on the paths this script manages, which also
   clears entries added by hand before this script existed. It does not touch the account's access
@@ -92,7 +93,7 @@ function Test-Elevated {
 #
 # Everything from here to the end of this section is kept identical in Install-MachineNode.ps1
 # and Set-ExcludedAccounts.ps1, and tests/exclude-accounts.test.ts fails when the two differ. The
-# script that holds it defines Write-Note, Write-Warn and Invoke-Native.
+# script that holds it defines Write-Note and Invoke-Native.
 # ---------------------------------------------------------------------------
 
 # Modify without SYNCHRONIZE. Windows leaves SYNCHRONIZE out of a Deny entry, so a check for the
@@ -149,11 +150,13 @@ function Get-CurrentUserSid {
 }
 
 # Why an account may not be excluded, or '' when it may. Excluding any of these would lock the node
-# out of its own files, or lock out the person setting it up.
+# out of its own files, or lock out the person setting it up. -ServiceSid takes more than one SID:
+# the standalone script refuses both the virtual account and the logon account the service has.
 function Get-ExclusionRefusal {
-  param([Parameter(Mandatory)] [string] $Sid, [string] $ServiceSid = '', [string] $InstallerSid = '')
+  param([Parameter(Mandatory)] [string] $Sid, [AllowEmptyCollection()] [AllowEmptyString()] [string[]] $ServiceSid = @(),
+        [string] $InstallerSid = '')
   if ($Sid -eq 'S-1-5-18') { return 'it is SYSTEM, which Windows and the service manager run as' }
-  if ($ServiceSid -and $Sid -eq $ServiceSid) { return 'it is the account the node service runs as' }
+  if (@($ServiceSid) -contains $Sid) { return 'it is the account the node service runs as' }
   if ($Sid -eq 'S-1-5-19') { return 'it is LocalService, the account the node service falls back to' }
   if ($Sid -eq 'S-1-5-20') { return 'it is NetworkService, a built-in service account' }
   if ($Sid -like 'S-1-5-80-*') { return 'it is a service account' }
@@ -167,7 +170,8 @@ function Get-ExclusionRefusal {
 # problem is reported, so one refusal names them all. A name may carry '.\' or this machine's name
 # in front; another machine's or a domain's name means an account that is not local.
 function Resolve-ExcludedAccounts {
-  param([AllowEmptyCollection()] [string[]] $Names = @(), [string] $ServiceSid = '', [string] $InstallerSid = '')
+  param([AllowEmptyCollection()] [string[]] $Names = @(),
+        [AllowEmptyCollection()] [AllowEmptyString()] [string[]] $ServiceSid = @(), [string] $InstallerSid = '')
   $accounts = @()
   $problems = @()
   if (@($Names).Count -eq 0) { return @{ Accounts = $accounts; Problems = $problems } }
@@ -214,6 +218,26 @@ function Resolve-ExcludedAccounts {
     $accounts += [pscustomobject]@{ name = $user; sid = $sid }
   }
   return @{ Accounts = $accounts; Problems = $problems }
+}
+
+# Sorts a stored or merged list for this run. An account that can never be excluded, the service
+# account among them, is refused: the run fails and the list has to be fixed. One that is now the
+# account running this is skipped with a warning and stays in the list, so the run does not lock
+# out the person running it, and the entries go back on once someone else runs it.
+function Split-ExclusionsToApply {
+  param([AllowEmptyCollection()] [object[]] $Accounts = @(),
+        [AllowEmptyCollection()] [AllowEmptyString()] [string[]] $ServiceSid = @(), [string] $InstallerSid = '')
+  $apply = @()
+  $skipped = @()
+  $refused = @()
+  foreach ($a in @($Accounts)) {
+    $why = Get-ExclusionRefusal -Sid $a.sid -ServiceSid $ServiceSid
+    if ($why) { $refused += "'$($a.name)' cannot be excluded: $why"; continue }
+    $why = Get-ExclusionRefusal -Sid $a.sid -ServiceSid $ServiceSid -InstallerSid $InstallerSid
+    if ($why) { $skipped += "'$($a.name)' is not applied on this run: $why"; continue }
+    $apply += $a
+  }
+  return @{ Apply = $apply; Skipped = $skipped; Refused = $refused }
 }
 
 # The stored list. Missing means nobody is excluded. Anything in it that is not a user name and a
@@ -323,7 +347,7 @@ function Get-ExclusionIcaclsArgs {
 function Test-ExclusionPresent {
   param([Parameter(Mandatory)] [string] $Path, [Parameter(Mandatory)] [string] $Sid,
         [bool] $Container = $true, [switch] $Any)
-  $acl = Get-Acl -LiteralPath $Path
+  $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
   foreach ($rule in @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]))) {
     if ([string] $rule.AccessControlType -ne 'Deny') { continue }
     if ($rule.IdentityReference.Value -ne $Sid) { continue }
@@ -342,22 +366,43 @@ function Test-ExclusionPresent {
 # Every folder and file under $Root whose access list does not inherit, which an inherited Deny
 # never reaches. A link is neither listed nor entered, so the walk cannot be carried outside the
 # tree it was asked about.
+#
+# A folder that cannot be listed, or an item whose access list cannot be read, could be exactly
+# the protected item that needs an entry. So the walk does not skip it: it carries on to collect
+# every such path, then throws naming them, and the caller reports failure instead of success.
 function Get-ProtectedItems {
   param([Parameter(Mandatory)] [string] $Root)
   $found = @()
+  $failures = @()
   $queue = New-Object System.Collections.Generic.Queue[string]
   $queue.Enqueue($Root)
   while ($queue.Count -gt 0) {
     $dir = $queue.Dequeue()
-    foreach ($child in @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue)) {
+    $children = @()
+    $listErrors = @()
+    try {
+      $children = @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue -ErrorVariable listErrors)
+    } catch {
+      $failures += "$dir (could not list it: $($_.Exception.Message))"
+      continue
+    }
+    foreach ($e in @($listErrors)) { $failures += "$dir (could not list all of it: $($e.Exception.Message))" }
+    foreach ($child in $children) {
       if (($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
       $acl = $null
-      try { $acl = Get-Acl -LiteralPath $child.FullName } catch { Write-Warn "could not read the access list of $($child.FullName): $($_.Exception.Message)" }
+      try { $acl = Get-Acl -LiteralPath $child.FullName -ErrorAction Stop }
+      catch { $failures += "$($child.FullName) (could not read its access list: $($_.Exception.Message))" }
       if ($acl -and $acl.AreAccessRulesProtected) {
         $found += [pscustomobject]@{ Path = $child.FullName; Container = [bool] $child.PSIsContainer }
       }
       if ($child.PSIsContainer) { $queue.Enqueue($child.FullName) }
     }
+  }
+  if ($failures.Count -gt 0) {
+    $more = ''
+    if ($failures.Count -gt 10) { $more = "; and $($failures.Count - 10) more" }
+    throw ("could not read everything under $Root, so a protected item there could be left without a deny entry: " +
+      (@($failures | Select-Object -First 10) -join '; ') + $more)
   }
   return $found
 }
@@ -381,7 +426,8 @@ function Get-ExclusionItems {
 }
 
 # Adds the Deny entries. One already in place is left alone, so a second run writes nothing.
-# Returns the number of entries written; throws on the first icacls failure.
+# Returns the number of entries written. Throws on the first icacls failure, and before writing
+# anything when the walk under the data folder could not read everything.
 function Set-AccountExclusions {
   param([AllowEmptyCollection()] [object[]] $Accounts = @(),
         [Parameter(Mandatory)] [string] $DataRoot, [Parameter(Mandatory)] [string] $SharedRoot)
@@ -402,8 +448,8 @@ function Set-AccountExclusions {
   return $written
 }
 
-# Takes the Deny entries off again. Returns the number of items changed; throws on the first
-# icacls failure.
+# Takes the Deny entries off again. Returns the number of items changed. Throws on the first
+# icacls failure, and before changing anything when the walk could not read everything.
 function Remove-AccountExclusions {
   param([AllowEmptyCollection()] [object[]] $Accounts = @(),
         [Parameter(Mandatory)] [string] $DataRoot, [Parameter(Mandatory)] [string] $SharedRoot)
@@ -427,6 +473,55 @@ function Remove-AccountExclusions {
 # ---------------------------------------------------------------------------
 # End of the section kept identical in Install-MachineNode.ps1 and Set-ExcludedAccounts.ps1.
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Who the node service is. Install-MachineNode.ps1 takes -ServiceAccount, so the service can log on
+# as a local user rather than its virtual account, and excluding that user would lock the running
+# node out of its own data and the shared root. Both identities are refused: the virtual account,
+# whose SID Windows derives from the service name whether or not the service exists, and the
+# account the installed service really logs on as. LocalService, the installer's fallback, is
+# refused by Get-ExclusionRefusal on its own.
+# ---------------------------------------------------------------------------
+
+# The installed service's logon account, as Windows records it, or '' when the service is not
+# installed. The tests replace this function.
+function Get-NodeServiceStartName {
+  $svc = Get-CimInstance -ClassName Win32_Service -Filter "Name='sukarfleet-node'" -ErrorAction Stop
+  if ($svc) { return [string] $svc.StartName }
+  return ''
+}
+
+# The SID of a logon account as Win32_Service spells it. The built-in names are matched rather than
+# looked up, because Windows spells NT AUTHORITY in the local language and a lookup of the English
+# name can fail on a French or German machine.
+function Resolve-ServiceLogonSid {
+  param([AllowEmptyString()] [string] $StartName)
+  $n = $StartName.Trim()
+  if (-not $n) { return '' }
+  if ($n -match '^(NT AUTHORITY\\)?(LocalSystem|SYSTEM)\z') { return 'S-1-5-18' }
+  if ($n -match '^(NT AUTHORITY\\)?LocalService\z') { return 'S-1-5-19' }
+  if ($n -match '^(NT AUTHORITY\\)?NetworkService\z') { return 'S-1-5-20' }
+  if ($n.StartsWith('.\')) { $n = $n.Substring(2) }
+  return [string] (ConvertTo-AccountSid -Name $n)
+}
+
+# @{ Sids; StartName; Problem }. A logon account that cannot be resolved is a problem, not a gap:
+# without its SID this script cannot tell whether a name it is asked to exclude is the service.
+function Get-NodeServiceSids {
+  $sids = @()
+  $sc = Invoke-Native -Exe 'sc.exe' -Arguments @('showsid', 'sukarfleet-node')
+  foreach ($line in $sc.Output) {
+    if ([string] $line -match 'S-1-5-80-[0-9-]+') { $sids += $Matches[0]; break }
+  }
+  $start = ''
+  try { $start = Get-NodeServiceStartName }
+  catch { return @{ Sids = $sids; StartName = ''; Problem = "could not ask Windows which account the node service logs on as: $($_.Exception.Message)" } }
+  if (-not $start) { return @{ Sids = $sids; StartName = ''; Problem = '' } }
+  $sid = Resolve-ServiceLogonSid -StartName $start
+  if (-not $sid) { return @{ Sids = $sids; StartName = $start; Problem = "the node service logs on as '$start', and Windows gives that name no SID" } }
+  if ($sids -notcontains $sid) { $sids += $sid }
+  return @{ Sids = $sids; StartName = $start; Problem = '' }
+}
 
 # ---------------------------------------------------------------------------
 # What was asked. Checked before anything is looked up, so a mistyped command is refused the same
@@ -470,19 +565,26 @@ if (-not $SharedRoot) {
   else { $SharedRoot = 'C:\AI_Agent' }
 }
 
-# The virtual account's SID, which Windows derives from the service name whether or not the service
-# exists. LocalService, the fallback, is refused by Get-ExclusionRefusal on its own.
-$ServiceSid = ''
-$sc = Invoke-Native -Exe 'sc.exe' -Arguments @('showsid', 'sukarfleet-node')
-foreach ($line in $sc.Output) {
-  if ([string] $line -match 'S-1-5-80-[0-9-]+') { $ServiceSid = $Matches[0]; break }
-}
+$Service = Get-NodeServiceSids
 
 $stored = Read-ExclusionList -Path $ExclusionList
 if (@($stored.Problems).Count -gt 0) {
   Write-Die ("the stored list could not be read: " + (@($stored.Problems) -join '; ') + ". Fix or delete $ExclusionList, then run this again. Nothing was changed.")
 }
 $storedAccounts = @($stored.Accounts)
+
+# Adding and reapplying both need to know who the service is, and both check every account they
+# are about to apply, the stored ones included.
+function Get-AccountsToApply {
+  param([AllowEmptyCollection()] [object[]] $Accounts = @())
+  if ($Service.Problem) { Write-Die "$($Service.Problem). Nothing was changed." }
+  $sorted = Split-ExclusionsToApply -Accounts $Accounts -ServiceSid $Service.Sids -InstallerSid (Get-CurrentUserSid)
+  if (@($sorted.Refused).Count -gt 0) {
+    Write-Die ('refused: ' + (@($sorted.Refused) -join '; ') + '. Remove those with -Remove <name>. Nothing was changed.')
+  }
+  foreach ($line in @($sorted.Skipped)) { Write-Warn "$line. Remove it with -Remove <name> if it should have access." }
+  return @($sorted.Apply)
+}
 
 function Write-StoredList {
   param([AllowEmptyCollection()] [object[]] $Accounts = @())
@@ -493,12 +595,14 @@ function Write-StoredList {
 }
 
 if ($AddList.Count -gt 0) {
-  $resolved = Resolve-ExcludedAccounts -Names $AddList -ServiceSid $ServiceSid -InstallerSid (Get-CurrentUserSid)
+  if ($Service.Problem) { Write-Die "$($Service.Problem). Nothing was changed." }
+  $resolved = Resolve-ExcludedAccounts -Names $AddList -ServiceSid $Service.Sids -InstallerSid (Get-CurrentUserSid)
   if (@($resolved.Problems).Count -gt 0) {
     Write-Die ('refused: ' + (@($resolved.Problems) -join '; ') + '. Nothing was changed.')
   }
-  $accounts = @(Merge-ExcludedAccounts -Stored $storedAccounts -Added @($resolved.Accounts))
-  Write-StoredList -Accounts $accounts
+  $merged = @(Merge-ExcludedAccounts -Stored $storedAccounts -Added @($resolved.Accounts))
+  $accounts = @(Get-AccountsToApply -Accounts $merged)
+  Write-StoredList -Accounts $merged
   $written = 0
   try { $written = Set-AccountExclusions -Accounts $accounts -DataRoot $DataRoot -SharedRoot $SharedRoot }
   catch { Write-Die "$($_.Exception.Message). Run this again with -Reapply once the cause is fixed." }
@@ -508,7 +612,8 @@ if ($AddList.Count -gt 0) {
 
 if ($RemoveList.Count -gt 0) {
   # A stored name is matched first, so an account that has since been deleted can still be
-  # forgotten. Any other name must be a local user: it may carry entries added by hand.
+  # forgotten. Any other name must be a local user: it may carry entries added by hand. The service
+  # account is not refused here: lifting an entry can only give access back.
   $lift = @()
   $others = @()
   foreach ($name in $RemoveList) {
@@ -518,7 +623,7 @@ if ($RemoveList.Count -gt 0) {
     if ($hit.Count -gt 0) { $lift += $hit } else { $others += $name }
   }
   if ($others.Count -gt 0) {
-    $resolved = Resolve-ExcludedAccounts -Names $others -ServiceSid $ServiceSid
+    $resolved = Resolve-ExcludedAccounts -Names $others
     if (@($resolved.Problems).Count -gt 0) {
       Write-Die ('refused: ' + (@($resolved.Problems) -join '; ') + '. Nothing was changed.')
     }
@@ -536,14 +641,12 @@ if ($RemoveList.Count -gt 0) {
 
 if ($Reapply) {
   if ($storedAccounts.Count -eq 0) { Write-Step 'no accounts are stored, so there is nothing to apply'; exit 0 }
-  foreach ($a in $storedAccounts) {
-    $why = Get-ExclusionRefusal -Sid $a.sid -ServiceSid $ServiceSid
-    if ($why) { Write-Die "$ExclusionList lists '$($a.name)', which cannot be excluded: $why. Remove it with -Remove $($a.name). Nothing was changed." }
-  }
+  $accounts = @(Get-AccountsToApply -Accounts $storedAccounts)
+  if ($accounts.Count -eq 0) { Write-Step 'no stored account can be applied on this run'; exit 0 }
   $written = 0
-  try { $written = Set-AccountExclusions -Accounts $storedAccounts -DataRoot $DataRoot -SharedRoot $SharedRoot }
+  try { $written = Set-AccountExclusions -Accounts $accounts -DataRoot $DataRoot -SharedRoot $SharedRoot }
   catch { Write-Die "$($_.Exception.Message). Run this again once the cause is fixed." }
-  Write-Step "$(@($storedAccounts | ForEach-Object { $_.name }) -join ', ') kept out of $DataRoot and $SharedRoot ($written new deny entries)"
+  Write-Step "$(@($accounts | ForEach-Object { $_.name }) -join ', ') kept out of $DataRoot and $SharedRoot ($written new deny entries)"
   exit 0
 }
 
@@ -552,12 +655,17 @@ if ($storedAccounts.Count -eq 0) {
   Write-Step "no accounts are excluded on this node. Every local account can read the console token and write $SharedRoot."
   exit 0
 }
-$items = @(Get-ExclusionItems -DataRoot $DataRoot -SharedRoot $SharedRoot)
+$items = @()
+try { $items = @(Get-ExclusionItems -DataRoot $DataRoot -SharedRoot $SharedRoot) }
+catch { Write-Die "$($_.Exception.Message). The check is incomplete." }
 $missing = 0
 foreach ($a in $storedAccounts) {
   Write-Step "$($a.name) ($($a.sid))"
   foreach ($t in $items) {
-    if (Test-ExclusionPresent -Path $t.Path -Sid $a.sid -Container $t.Container) { Write-Note "  denied on $($t.Path)" }
+    $present = $false
+    try { $present = Test-ExclusionPresent -Path $t.Path -Sid $a.sid -Container $t.Container }
+    catch { Write-Die "could not read the access list of $($t.Path): $($_.Exception.Message). The check is incomplete." }
+    if ($present) { Write-Note "  denied on $($t.Path)" }
     else { Write-Warn "  NOT denied on $($t.Path)"; $missing++ }
   }
 }

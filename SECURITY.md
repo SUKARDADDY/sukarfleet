@@ -322,12 +322,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\sukarfleet
 that went missing, and running it with no switch lists the stored accounts and checks each entry.
 More than one name goes comma separated. The list lives in
 `C:\ProgramData\sukarfleet\node\excluded-accounts.json`. SYSTEM, LocalService, NetworkService, any
-service account (the node's own included), Administrators and other built-in groups, the account
-running the command, and anything that is not a local user are refused.
+service account, the account the node service logs on as (a local user, if the node was installed
+with `-ServiceAccount`), Administrators and other built-in groups, the account running the command,
+and anything that is not a local user are refused. A stored account that has since become the
+account running the command is skipped with a warning rather than applied.
 
 Each excluded account gets an explicit Deny Modify entry, which takes away read as well as write, on
 `C:\ProgramData\sukarfleet` and on `C:\AI_Agent` (both inherited by everything below that inherits),
-and on every item under `C:\ProgramData\sukarfleet` that does not inherit.
+and on every item under `C:\ProgramData\sukarfleet` that does not inherit. If any folder there
+cannot be listed, or any item's access list cannot be read, the command fails and names the paths,
+because the item it could not read may be one that needs an entry.
 
 **The trap: a Deny on the parent folder is not enough.** The `node` and `easytier` folders are created
 with inheritance turned off, and on a real install so was the console token. A Deny on `C:\ProgramData\sukarfleet` reaches

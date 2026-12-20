@@ -96,6 +96,29 @@ describe('(a) the installer, the standalone script and the docs agree', () => {
     expect(EXCLUDE_TEXT).toContain("$ExclusionList = Join-Path $NodeDir 'excluded-accounts.json'");
   });
 
+  test('every stored account is checked again against the service and the account running the install', () => {
+    const fn = MACHINE_TEXT.slice(at(MACHINE_TEXT, 'function Invoke-AccountExclusion'), at(MACHINE_TEXT, "\nInvoke-AccountExclusion -When 'after the shared root'"));
+    expect(fn).toContain('Split-ExclusionsToApply -Accounts $accounts -ServiceSid $ServiceSid -InstallerSid (Get-CurrentUserSid)');
+    // Refused stops the run before the list is written; skipped only warns; only Apply is applied.
+    expect(fn.indexOf('$sorted.Refused')).toBeLessThan(fn.indexOf('Write-ExclusionList'));
+    expect(fn).toContain('$accounts = @($sorted.Apply)');
+  });
+
+  test('the standalone script asks Windows who the service logs on as, for -Add and -Reapply', () => {
+    // sc.exe showsid only knows the virtual account; the logon account comes from Win32_Service.
+    expect(EXCLUDE_TEXT.match(/sc\.exe/g)?.length).toBe(1);
+    expect(EXCLUDE_TEXT).toContain(`Get-CimInstance -ClassName Win32_Service -Filter "Name='sukarfleet-node'" -ErrorAction Stop`);
+    const add = EXCLUDE_TEXT.slice(at(EXCLUDE_TEXT, 'if ($AddList.Count -gt 0) {\n  if ($Service.Problem)'), at(EXCLUDE_TEXT, 'if ($RemoveList.Count -gt 0) {\n'));
+    expect(add).toContain('Resolve-ExcludedAccounts -Names $AddList -ServiceSid $Service.Sids -InstallerSid (Get-CurrentUserSid)');
+    expect(add).toContain('Get-AccountsToApply -Accounts $merged');
+    expect(add.indexOf('Get-AccountsToApply')).toBeLessThan(add.indexOf('Write-StoredList'));
+    const reapply = EXCLUDE_TEXT.slice(at(EXCLUDE_TEXT, 'if ($Reapply) {\n  if ($storedAccounts'), at(EXCLUDE_TEXT, '# No mode: show the stored list'));
+    expect(reapply).toContain('Get-AccountsToApply -Accounts $storedAccounts');
+    const helper = EXCLUDE_TEXT.slice(at(EXCLUDE_TEXT, 'function Get-AccountsToApply'), at(EXCLUDE_TEXT, 'function Write-StoredList'));
+    expect(helper).toContain('if ($Service.Problem) { Write-Die');
+    expect(helper).toContain('Split-ExclusionsToApply -Accounts $Accounts -ServiceSid $Service.Sids -InstallerSid (Get-CurrentUserSid)');
+  });
+
   test('Inno Setup passes /EXCLUDEACCOUNTS into the machine-wide settings file and nowhere else', () => {
     expect(ISS_TEXT).toContain("Result := Trim(ParamValue('EXCLUDEACCOUNTS', ''));");
     const machine = ISS_TEXT.slice(at(ISS_TEXT, 'function MachineSettings('), at(ISS_TEXT, 'procedure RunScopeInstaller('));
@@ -137,13 +160,13 @@ async function pwsh(dir: string, args: string[], env: Record<string, string> = {
   return { stdout, stderr, code };
 }
 
-// The lookups the section makes of Windows, answered for a machine with three local users. The
-// installer runs as 'owner'.
+// The lookups the section makes of Windows, answered for a machine with four local users. The
+// installer runs as 'owner'. 'node-svc' is a local user the node service can be told to log on as.
 const STUBS = String.raw`
 function Write-Note { param([string] $m) }
 function Write-Warn { param([string] $m) }
 function Get-LocalUserSids {
-  return @{ 'ci-runner' = 'S-1-5-21-1-2-3-1001'; 'owner' = 'S-1-5-21-1-2-3-1000'; 'kid' = 'S-1-5-21-1-2-3-1002' }
+  return @{ 'ci-runner' = 'S-1-5-21-1-2-3-1001'; 'owner' = 'S-1-5-21-1-2-3-1000'; 'kid' = 'S-1-5-21-1-2-3-1002'; 'node-svc' = 'S-1-5-21-1-2-3-1003' }
 }
 function ConvertTo-AccountSid {
   param([string] $Name)
@@ -154,6 +177,7 @@ function ConvertTo-AccountSid {
     'LocalService' = 'S-1-5-19'; 'NetworkService' = 'S-1-5-20'
     'Users' = 'S-1-5-32-545'; 'Everyone' = 'S-1-1-0'
     'OTHERDOMAIN\someone' = 'S-1-5-21-9-9-9-1105'
+    'node-svc' = 'S-1-5-21-1-2-3-1003'; 'PC-01\node-svc' = 'S-1-5-21-1-2-3-1003'
   }
   if ($known.ContainsKey($Name)) { return $known[$Name] }
   return ''
@@ -167,8 +191,11 @@ describePwsh('(b) the exclusion section, run for real against stubs', () => {
   beforeAll(() => { dir = mkdtempSync(join(tmpdir(), 'sukarfleet-exclude-')); });
   afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
-  /** Loads the section out of the installer, then the stubs, then runs body; body prints JSON. */
-  async function run(body: string): Promise<any> {
+  /**
+   * Loads the section out of the installer, then (with standalone) the service lookups out of
+   * Set-ExcludedAccounts.ps1, then the stubs, then runs body; body prints JSON.
+   */
+  async function run(body: string, opts: { standalone?: boolean } = {}): Promise<any> {
     const file = join(dir, `case-${crypto.randomUUID()}.ps1`);
     writeFileSync(file, [
       'param([string] $Script)',
@@ -178,6 +205,13 @@ describePwsh('(b) the exclusion section, run for real against stubs', () => {
       `$start = $text.IndexOf('${SECTION_START}')`,
       `$end = $text.IndexOf('${SECTION_END}')`,
       '. ([scriptblock]::Create($text.Substring($start, $end - $start)))',
+      ...(opts.standalone ? [
+        `$ast = [System.Management.Automation.Language.Parser]::ParseFile('${EXCLUDE_PS1.replace(/'/g, "''")}', [ref]$null, [ref]$null)`,
+        "$want = @('Get-NodeServiceStartName', 'Resolve-ServiceLogonSid', 'Get-NodeServiceSids')",
+        '$fns = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $want -contains $n.Name }, $false)',
+        'if (@($fns).Count -ne 3) { throw "expected 3 service functions" }',
+        'foreach ($f in $fns) { . ([scriptblock]::Create($f.Extent.Text)) }',
+      ] : []),
       STUBS,
       body,
     ].join('\n'));
@@ -374,6 +408,140 @@ try { [void] (Set-AccountExclusions -Accounts @($ci) -DataRoot $D -SharedRoot 'C
 ${out('@{ msg = $msg; calls = (Take-Calls) }')}`);
     expect(r.msg).toBe('icacls exited 5 while denying ci-runner on C:\\ProgramData\\sukarfleet: Access is denied.');
     expect(r.calls).toHaveLength(1);
+  }, 30_000);
+
+  // A pretend tree for the walk itself: Get-ChildItem and Get-Acl replaced by advanced functions,
+  // so -ErrorAction and -ErrorVariable behave as they do on the real cmdlets.
+  const FAKE_TREE = String.raw`
+$D = 'C:\ProgramData\sukarfleet'
+function New-Item2 { param([string] $Path, [switch] $Dir, [switch] $Link)
+  $a = [IO.FileAttributes]::Normal
+  if ($Dir) { $a = [IO.FileAttributes]::Directory }
+  if ($Link) { $a = $a -bor [IO.FileAttributes]::ReparsePoint }
+  return [pscustomobject]@{ FullName = $Path; PSIsContainer = [bool] $Dir; Attributes = $a }
+}
+$script:tree = @{
+  $D = @((New-Item2 "$D\node" -Dir), (New-Item2 "$D\easytier" -Dir), (New-Item2 "$D\elsewhere" -Dir -Link), (New-Item2 "$D\install-machine.log"))
+  "$D\node" = @((New-Item2 "$D\node\console-token"), (New-Item2 "$D\node\id_sukarfleet_ed25519"), (New-Item2 "$D\node\state" -Dir))
+  "$D\node\state" = @((New-Item2 "$D\node\state\audit.log"))
+  "$D\easytier" = @((New-Item2 "$D\easytier\fleet.toml"))
+  "$D\elsewhere" = @((New-Item2 "$D\elsewhere\not-ours"))
+}
+$script:protected = @("$D\node", "$D\easytier", "$D\node\console-token", "$D\node\id_sukarfleet_ed25519", "$D\elsewhere")
+$script:aclFail = @()
+$script:listFail = @()
+$script:listThrow = @()
+$script:listed = New-Object System.Collections.Generic.List[string]
+function Get-ChildItem {
+  [CmdletBinding()]
+  param([string] $LiteralPath, [switch] $Force)
+  $script:listed.Add($LiteralPath)
+  if ($script:listThrow -contains $LiteralPath) { throw 'The device is not ready.' }
+  if ($script:listFail -contains $LiteralPath) { Write-Error "Access to the path '$LiteralPath\secrets' is denied." }
+  if ($script:tree.ContainsKey($LiteralPath)) { foreach ($c in $script:tree[$LiteralPath]) { $c } }
+}
+function Get-Acl {
+  [CmdletBinding()]
+  param([string] $LiteralPath)
+  if ($script:aclFail -contains $LiteralPath) { throw 'Attempted to perform an unauthorized operation.' }
+  return [pscustomobject]@{ AreAccessRulesProtected = ($script:protected -contains $LiteralPath) }
+}
+function Test-Path { param([string] $LiteralPath) return ($LiteralPath -eq $D -or $LiteralPath -eq 'C:\AI_Agent' -or $script:tree.ContainsKey($LiteralPath) -or ($script:tree.Values | ForEach-Object { $_ } | Where-Object { $_.FullName -eq $LiteralPath })) }
+function Test-ExclusionPresent { param([string] $Path, [string] $Sid, [bool] $Container = $true, [switch] $Any) return $false }
+$script:calls = New-Object System.Collections.Generic.List[string]
+function Invoke-Native { param([string] $Exe, [string[]] $Arguments) $script:calls.Add(($Arguments -join ' ')); return [pscustomobject]@{ Output = @(); ExitCode = 0 } }
+$ci = [pscustomobject]@{ name = 'ci-runner'; sid = 'S-1-5-21-1-2-3-1001' }
+function Try-Walk { param([scriptblock] $Do)
+  $msg = ''
+  try { [void] (& $Do) } catch { $msg = $_.Exception.Message }
+  return @{ msg = $msg; calls = @($script:calls) }
+}
+`;
+
+  test('the walk finds every protected item, and neither lists nor enters a link', async () => {
+    const r = await run(`${FAKE_TREE}
+$found = @(Get-ProtectedItems -Root $D | ForEach-Object { $_.Path })
+${out('@{ found = $found; listed = @($script:listed) }')}`);
+    expect(r.found).toEqual([
+      'C:\\ProgramData\\sukarfleet\\node', 'C:\\ProgramData\\sukarfleet\\easytier',
+      'C:\\ProgramData\\sukarfleet\\node\\console-token', 'C:\\ProgramData\\sukarfleet\\node\\id_sukarfleet_ed25519',
+    ]);
+    expect(r.listed).not.toContain('C:\\ProgramData\\sukarfleet\\elsewhere');
+  }, 30_000);
+
+  test('an access list that cannot be read fails the whole run, names the path, and writes nothing', async () => {
+    const r = await run(`${FAKE_TREE}
+$script:aclFail = @("$D\\node\\id_sukarfleet_ed25519")
+$set = Try-Walk { Set-AccountExclusions -Accounts @($ci) -DataRoot $D -SharedRoot 'C:\\AI_Agent' }
+$lift = Try-Walk { Remove-AccountExclusions -Accounts @($ci) -DataRoot $D -SharedRoot 'C:\\AI_Agent' }
+${out('@{ set = $set; lift = $lift }')}`);
+    for (const x of [r.set, r.lift]) {
+      expect(x.msg).toBe('could not read everything under C:\\ProgramData\\sukarfleet, so a protected item there could be left without a deny entry: C:\\ProgramData\\sukarfleet\\node\\id_sukarfleet_ed25519 (could not read its access list: Attempted to perform an unauthorized operation.)');
+      expect(x.calls).toEqual([]);
+    }
+  }, 30_000);
+
+  test('a folder that cannot be listed, wholly or in part, fails the run and names every such path', async () => {
+    const r = await run(`${FAKE_TREE}
+$script:listFail = @("$D\\node")
+$script:listThrow = @("$D\\easytier")
+$set = Try-Walk { Set-AccountExclusions -Accounts @($ci) -DataRoot $D -SharedRoot 'C:\\AI_Agent' }
+${out('$set')}`);
+    expect(r.msg).toContain('could not read everything under C:\\ProgramData\\sukarfleet');
+    expect(r.msg).toContain("C:\\ProgramData\\sukarfleet\\node (could not list all of it: Access to the path 'C:\\ProgramData\\sukarfleet\\node\\secrets' is denied.)");
+    expect(r.msg).toContain('C:\\ProgramData\\sukarfleet\\easytier (could not list it: The device is not ready.)');
+    // The walk carried on past the first failure, so the refusal names both.
+    expect(r.calls).toEqual([]);
+  }, 30_000);
+
+  test('the standalone script refuses the account the installed service logs on as, and its virtual account', async () => {
+    const r = await run(`
+$script:start = '.\\node-svc'
+function Get-NodeServiceStartName { if ($script:start -eq 'THROW') { throw 'RPC server is unavailable.' }; return $script:start }
+function Invoke-Native { param([string] $Exe, [string[]] $Arguments) return [pscustomobject]@{ Output = @('', 'NAME: sukarfleet-node', 'SERVICE SID: S-1-5-80-11-22-33-44-55', 'STATUS: Active'); ExitCode = 0 } }
+$svc = Get-NodeServiceSids
+$add = Resolve-ExcludedAccounts -Names @('node-svc', 'PC-01\\node-svc', 'NT SERVICE\\sukarfleet-node', 'ci-runner') -ServiceSid $svc.Sids -InstallerSid (Get-CurrentUserSid)
+$stored = @([pscustomobject]@{ name = 'node-svc'; sid = 'S-1-5-21-1-2-3-1003' }, [pscustomobject]@{ name = 'ci-runner'; sid = 'S-1-5-21-1-2-3-1001' })
+$reapply = Split-ExclusionsToApply -Accounts $stored -ServiceSid $svc.Sids -InstallerSid (Get-CurrentUserSid)
+$cases = @{}
+foreach ($n in @('NT AUTHORITY\\LocalService', 'LocalSystem', 'NT SERVICE\\sukarfleet-node', '', 'OTHERDOMAIN\\ghost', 'THROW')) {
+  $script:start = $n
+  $cases[$n] = Get-NodeServiceSids
+}
+${out('@{ svc = $svc; add = $add; reapply = $reapply; cases = $cases }')}`, { standalone: true });
+    expect(r.svc).toEqual({ Sids: ['S-1-5-80-11-22-33-44-55', 'S-1-5-21-1-2-3-1003'], StartName: '.\\node-svc', Problem: '' });
+    expect(r.add.Accounts).toEqual([{ name: 'ci-runner', sid: 'S-1-5-21-1-2-3-1001' }]);
+    expect(r.add.Problems).toEqual([
+      "'node-svc' cannot be excluded: it is the account the node service runs as",
+      "'PC-01\\node-svc' cannot be excluded: it is the account the node service runs as",
+      "'NT SERVICE\\sukarfleet-node' cannot be excluded: it is the account the node service runs as",
+    ]);
+    expect(r.reapply.Apply).toEqual([{ name: 'ci-runner', sid: 'S-1-5-21-1-2-3-1001' }]);
+    expect(r.reapply.Refused).toEqual(["'node-svc' cannot be excluded: it is the account the node service runs as"]);
+    const c = r.cases;
+    expect(c['NT AUTHORITY\\LocalService'].Sids).toEqual(['S-1-5-80-11-22-33-44-55', 'S-1-5-19']);
+    expect(c['LocalSystem'].Sids).toEqual(['S-1-5-80-11-22-33-44-55', 'S-1-5-18']);
+    expect(c['NT SERVICE\\sukarfleet-node'].Sids).toEqual(['S-1-5-80-11-22-33-44-55']);
+    // Not installed: the virtual account only, and nothing to complain about.
+    expect(c[''].Sids).toEqual(['S-1-5-80-11-22-33-44-55']);
+    expect(c[''].Problem).toBe('');
+    // A logon account that resolves to nothing, or a WMI that does not answer, is a problem: the
+    // script cannot tell whether a name is the service, so it must not guess.
+    expect(c['OTHERDOMAIN\\ghost'].Problem).toBe("the node service logs on as 'OTHERDOMAIN\\ghost', and Windows gives that name no SID");
+    expect(c['THROW'].Problem).toBe('could not ask Windows which account the node service logs on as: RPC server is unavailable.');
+  }, 30_000);
+
+  test('a stored account that is now the account running this is skipped with a reason, not applied', async () => {
+    const r = await run(`
+$stored = @(
+  [pscustomobject]@{ name = 'ci-runner'; sid = 'S-1-5-21-1-2-3-1001' }
+  [pscustomobject]@{ name = 'owner'; sid = 'S-1-5-21-1-2-3-1000' }
+  [pscustomobject]@{ name = 'kid'; sid = 'S-1-5-21-1-2-3-1002' }
+)
+${out('Split-ExclusionsToApply -Accounts $stored -ServiceSid @($SvcSid) -InstallerSid (Get-CurrentUserSid)')}`);
+    expect(r.Apply.map((a: { name: string }) => a.name)).toEqual(['ci-runner', 'kid']);
+    expect(r.Skipped).toEqual(["'owner' is not applied on this run: it is the account running this, and it would lock you out of the node you are setting up"]);
+    expect(r.Refused).toEqual([]);
   }, 30_000);
 
   test('the stored list round-trips, is not rewritten when unchanged, and a damaged one is refused', async () => {
