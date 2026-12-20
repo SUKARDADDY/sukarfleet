@@ -366,19 +366,42 @@ Defender Firewall rules do not filter loopback traffic. A leaked secret lets a m
 network. What that alone buys is bounded by "The mesh is not the security boundary" above, but
 replacing the secret means giving every machine in the fleet a new one.
 
-**What the exclusion covers.** Each excluded account also gets two persistent
-Windows Filtering Platform (WFP) filters, one at `FWPM_LAYER_ALE_AUTH_CONNECT_V4` and one at `_V6`. They block a
-connection when the remote port is the portal's port, the connection is loopback (127.0.0.1, ::1 or
-any of the machine's own addresses), and the process runs as that account. The account's
-`easytier-cli` then fails, and a raw connect gets "An attempt was made to access a socket in a way
-forbidden by its access permissions". The filters live under a WFP provider and sublayer of their
-own, both named `sukarfleet excluded accounts`, with fixed keys, so another program that manages
-WFP filters does not remove them. They stay across service restarts and reboots. The same commands
-manage them as manage the Deny entries: `-ExcludeAccounts` at install time, and
+**What the exclusion covers.** The excluded accounts are kept off the portal by persistent
+Windows Filtering Platform (WFP) filters, two for IPv4 at `FWPM_LAYER_ALE_AUTH_CONNECT_V4` and two
+for IPv6 at `_V6`. Both pairs act on loopback connections (127.0.0.1, ::1 or any of the machine's own
+addresses) to the portal's port:
+
+- A permit filter, at the higher weight, matches a process whose token passes an access check
+  against a descriptor that first denies every excluded account and then allows Everyone, ALL
+  APPLICATION PACKAGES and ALL RESTRICTED APPLICATION PACKAGES.
+- A block filter below it, with no user condition, refuses everything the permit did not let
+  through. The excluded account's `easytier-cli` then fails, and a raw connect gets "An attempt was
+  made to access a socket in a way forbidden by its access permissions".
+
+**Why a permit that denies, and not a block that names the account.** An allow entry for a SID
+does not match a token in which that SID is marked deny-only. Any standard user can start a child
+from a restricted copy of its own token with its own user SID deny-only, as a browser sandbox does,
+and that needs no privilege. A filter that blocked "processes of `ci-runner`" would not match that
+child, and the child could read the mesh secret. An earlier version of this change did exactly
+that, and the child connected on a real node. A deny entry does match a deny-only SID, so the child
+fails the permit and falls to the block. A token that disables Everyone, or carries restricting
+SIDs, fails the permit too. A low-integrity child of an excluded account is refused as well. Every
+other account passes the permit: the node service, which drives the portal, SYSTEM,
+administrators, and the other local users. App container processes are kept off loopback by
+Windows itself unless they are exempted, and the package groups in the descriptor let an exempted
+one of a non-excluded user through.
+
+The filters live under a WFP provider and sublayer of their own, both named `sukarfleet excluded
+accounts`, with fixed keys, so another program that manages WFP filters does not remove them. They
+stay across service restarts and reboots. One permit names every excluded account, so the filters
+are rewritten whenever the list or the port changes, all four in one WFP transaction: there is no
+moment with the block in place and the permit missing, which would also lock the node service out
+of its own mesh. With no account excluded, they are all removed, with the provider and sublayer.
+The same commands manage them as manage the Deny entries: `-ExcludeAccounts` at install time, and
 `Set-ExcludedAccounts.ps1` with `-Add`, `-Remove`, `-Reapply`, or no switch to check. Running any of
 them twice changes nothing the second time. The port comes from the `-r` argument the mesh service
 was registered with, or from `easytier.rpcAddr` in the node config when that service is not there
-yet. Every other account keeps its access, and so does the node service, which drives the portal.
+yet.
 
 On a node that already has excluded accounts, apply the filters with:
 

@@ -191,7 +191,8 @@ if (Test-Path -LiteralPath (Join-Path $NodeDir 'excluded-accounts.json')) {
   Write-Host '      "sukarfleet excluded accounts", keep them off the EasyTier RPC portal of the mesh service'
   Write-Host '      that is left. Re-installing applies the list again. To let an account back in, run'
   Write-Host '      Set-ExcludedAccounts.ps1 -Remove <name> from a copy of install\windows before you delete'
-  Write-Host '      the data, or icacls <path> /remove:d <name>.'
+  Write-Host '      the data. That lifts both. icacls <path> /remove:d <name> lifts only the Deny entries:'
+  Write-Host '      the filters stay until Set-ExcludedAccounts.ps1 -Remove takes them off.'
   Write-Host ''
 }
 Write-Host '    the traverse entries on the profile directories above any repository that was'

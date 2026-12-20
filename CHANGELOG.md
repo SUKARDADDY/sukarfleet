@@ -17,9 +17,10 @@ other. Anything else has to be read here first.
 - **Excluded accounts can no longer read the mesh secret from the EasyTier RPC portal.** EasyTier
   serves an unauthenticated management portal on 127.0.0.1:15888, and on a machine-wide Windows node
   any local account could run `easytier-cli node config` against it and read the network secret,
-  or change the mesh. `-ExcludeAccounts` and `Set-ExcludedAccounts.ps1` now also add two persistent
-  Windows Filtering Platform filters per excluded account that block its loopback connections to
-  the portal's port. Run `Set-ExcludedAccounts.ps1 -Reapply` on a node excluded before this change.
+  or change the mesh. `-ExcludeAccounts` and `Set-ExcludedAccounts.ps1` now also add persistent Windows
+  Filtering Platform filters: a permit for every process except the excluded accounts', then a
+  block for the rest. A restricted-token child of an excluded account, with its user SID
+  deny-only, is refused too. Run `Set-ExcludedAccounts.ps1 -Reapply` on a node excluded before this change.
 - **The Windows installer no longer passes wizard answers through a command shell.** Setup used to
   start its PowerShell scripts through `cmd.exe`, with each answer spliced between double quotes.
   A peer address, machine name or other field holding a double quote and an ampersand ran the rest
