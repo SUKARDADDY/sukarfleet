@@ -16,7 +16,8 @@
 
     - Every local account can operate the node. The console token is readable by BUILTIN\Users,
       because on a shared machine every account is an operator. SECURITY.md has the one icacls
-      line that narrows it to a group.
+      line that narrows it to a group. -ExcludeAccounts keeps named local accounts out, such as
+      the account a CI runner runs as, and leaves every other account as it was.
 
     - The admin lane stays off, for the same reasons Install-Sukarfleet.ps1 states.
 
@@ -75,6 +76,13 @@ param(
   # granted below. LocalService is the documented fallback for a machine that refuses to grant
   # the virtual account "log on as a service".
   [string] $ServiceAccount = 'NT SERVICE\sukarfleet-node',
+
+  # --- accounts kept out ---
+  # Local accounts that must not operate this node or write the shared root, such as the account
+  # a CI runner runs as. Each gets an explicit Deny on the node's data, the console token and the
+  # shared root. Comma separated, for the same reason as -PeerUri. Stored in the node folder, so
+  # an upgrade applies the list again; Set-ExcludedAccounts.ps1 changes it later.
+  [string[]] $ExcludeAccounts = @(),
 
   # --- behaviour ---
   [switch] $SkipTray,
@@ -410,12 +418,374 @@ $SettingsSchema = @{
   NoOpen             = 'bool'
   Preflight          = 'bool'
   SecretWillBeStaged = 'bool'
+  ExcludeAccounts    = 'string[]'
   LogFile            = 'string'
 }
 
 if ($SettingsFile) {
   Import-InstallerSettings -Path $SettingsFile -Schema $SettingsSchema -BoundCount $PSBoundParameters.Count
 }
+
+# ---------------------------------------------------------------------------
+# Accounts kept out of the node
+#
+# A machine-wide node lets every local account read the console token and write the shared root,
+# because on a personal PC every account is an operator (SECURITY.md). A PC that also runs CI as
+# its own local account, a GitHub Actions runner for example, has one account that is not. Every
+# job it runs could read the token, drive the node, and write synced content that reaches every
+# paired machine. This section keeps named local accounts out and leaves everyone else as they
+# were.
+#
+# Each excluded account gets an explicit Deny Modify, which takes away read as well as write, on:
+#   - the data folder (C:\ProgramData\sukarfleet), inherited by everything under it that inherits;
+#   - the node folder, the EasyTier folder and the console token, by name;
+#   - every other folder or file under the data folder whose access list does not inherit;
+#   - the shared root, inherited by everything under it.
+# The middle two are the trap. The node folder, the EasyTier folder and the token are created
+# with inheritance turned off, so a Deny on the data folder alone reaches none of them. Windows
+# grants Bypass Traverse Checking to everyone, so a user can open a file by its full path
+# whenever that file's own access list lets them, whatever its parent folder says.
+#
+# The accounts are stored by name and SID in excluded-accounts.json in the node folder, which
+# only SYSTEM, Administrators and the service can read, so an upgrade applies them again.
+#
+# Everything from here to the end of this section is kept identical in Install-MachineNode.ps1
+# and Set-ExcludedAccounts.ps1, and tests/exclude-accounts.test.ts fails when the two differ. The
+# script that holds it defines Write-Note, Write-Warn and Invoke-Native.
+# ---------------------------------------------------------------------------
+
+# Modify without SYNCHRONIZE. Windows leaves SYNCHRONIZE out of a Deny entry, so a check for the
+# whole Modify mask would never find the entry it had just written.
+$script:ExclusionMask = 0x000301BF
+
+# A comma-separated list, as powershell.exe -File hands a [string[]] over, or a real list, or a
+# mix of both. A Windows account name cannot contain a comma.
+function Split-AccountList {
+  param([AllowEmptyCollection()] [AllowEmptyString()] [string[]] $Text = @())
+  $out = @()
+  foreach ($part in @($Text)) {
+    if ($null -eq $part) { continue }
+    foreach ($name in ([string] $part -split ',')) {
+      $trimmed = $name.Trim()
+      if ($trimmed) { $out += $trimmed }
+    }
+  }
+  return $out
+}
+
+# A user name, optionally behind a machine or domain name and a backslash. Windows refuses these
+# characters in a user name, and a user name is at most 20 characters.
+function Test-AccountNameText {
+  param([AllowEmptyString()] [string] $Name)
+  if ($Name -notmatch '^(?:(?:\.|[A-Za-z0-9 ._-]{1,63})\\)?([^\\\x00-\x1f\x7f"/\[\]:;|=,+*?<>@]{1,20})\z') { return $false }
+  return ($Matches[1] -notmatch '^[. ]+\z')
+}
+
+# Local user accounts, name to SID. WMI answers the same under Windows PowerShell 5.1 and 7 and
+# in a 32-bit process, which Get-LocalUser does not. The tests replace this function.
+function Get-LocalUserSids {
+  $map = @{}
+  foreach ($u in @(Get-CimInstance -ClassName Win32_UserAccount -Filter 'LocalAccount=True' -ErrorAction Stop)) {
+    $map[[string] $u.Name] = [string] $u.SID
+  }
+  return $map
+}
+
+# The SID Windows gives a name that is not a local user, or '' when it gives none. Asked so a
+# refusal can say "that is SYSTEM" rather than "no such user". The tests replace this function.
+function ConvertTo-AccountSid {
+  param([Parameter(Mandatory)] [string] $Name)
+  try {
+    return (New-Object Security.Principal.NTAccount($Name)).Translate([Security.Principal.SecurityIdentifier]).Value
+  } catch {
+    return ''
+  }
+}
+
+# The tests replace this function too.
+function Get-CurrentUserSid {
+  return [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+}
+
+# Why an account may not be excluded, or '' when it may. Excluding any of these would lock the node
+# out of its own files, or lock out the person setting it up.
+function Get-ExclusionRefusal {
+  param([Parameter(Mandatory)] [string] $Sid, [string] $ServiceSid = '', [string] $InstallerSid = '')
+  if ($Sid -eq 'S-1-5-18') { return 'it is SYSTEM, which Windows and the service manager run as' }
+  if ($ServiceSid -and $Sid -eq $ServiceSid) { return 'it is the account the node service runs as' }
+  if ($Sid -eq 'S-1-5-19') { return 'it is LocalService, the account the node service falls back to' }
+  if ($Sid -eq 'S-1-5-20') { return 'it is NetworkService, a built-in service account' }
+  if ($Sid -like 'S-1-5-80-*') { return 'it is a service account' }
+  if ($Sid -eq 'S-1-5-32-544') { return 'it is the Administrators group' }
+  if ($InstallerSid -and $Sid -eq $InstallerSid) { return 'it is the account running this, and it would lock you out of the node you are setting up' }
+  if ($Sid -notmatch '^S-1-5-21-\d+-\d+-\d+-\d+\z') { return 'it is a built-in account or group, not a user' }
+  return ''
+}
+
+# Turns names into @{ Accounts = @(name and SID); Problems = @() }. Every name is checked and every
+# problem is reported, so one refusal names them all. A name may carry '.\' or this machine's name
+# in front; another machine's or a domain's name means an account that is not local.
+function Resolve-ExcludedAccounts {
+  param([AllowEmptyCollection()] [string[]] $Names = @(), [string] $ServiceSid = '', [string] $InstallerSid = '')
+  $accounts = @()
+  $problems = @()
+  if (@($Names).Count -eq 0) { return @{ Accounts = $accounts; Problems = $problems } }
+  $locals = Get-LocalUserSids
+  $seen = @{}
+  foreach ($name in @($Names)) {
+    if (-not (Test-AccountNameText $name)) {
+      $problems += "'$name' is not a Windows account name"
+      continue
+    }
+    $prefix = ''
+    $user = $name
+    $cut = $name.IndexOf('\')
+    if ($cut -ge 0) {
+      $prefix = $name.Substring(0, $cut)
+      $user = $name.Substring($cut + 1)
+    }
+    $localPrefix = (-not $prefix) -or ($prefix -eq '.') -or ($env:COMPUTERNAME -and $prefix -eq $env:COMPUTERNAME)
+    $sid = ''
+    $isLocalUser = $false
+    if ($localPrefix -and $locals.ContainsKey($user)) {
+      $sid = [string] $locals[$user]
+      $isLocalUser = $true
+    } else {
+      $lookup = $name
+      if ($prefix -eq '.') { $lookup = $user }
+      $sid = [string] (ConvertTo-AccountSid -Name $lookup)
+    }
+    if (-not $sid) {
+      $problems += "'$name' is not an account on this machine"
+      continue
+    }
+    $why = Get-ExclusionRefusal -Sid $sid -ServiceSid $ServiceSid -InstallerSid $InstallerSid
+    if ($why) {
+      $problems += "'$name' cannot be excluded: $why"
+      continue
+    }
+    if (-not $isLocalUser) {
+      $problems += "'$name' is not a local user account on this machine. Name a local account, such as the one a CI runner runs as"
+      continue
+    }
+    if ($seen.ContainsKey($sid)) { continue }
+    $seen[$sid] = $true
+    $accounts += [pscustomobject]@{ name = $user; sid = $sid }
+  }
+  return @{ Accounts = $accounts; Problems = $problems }
+}
+
+# The stored list. Missing means nobody is excluded. Anything in it that is not a user name and a
+# local user SID is a problem, not something to skip: a list that cannot be read must not
+# quietly turn into "nobody is excluded".
+function Read-ExclusionList {
+  param([Parameter(Mandatory)] [string] $Path)
+  $accounts = @()
+  $problems = @()
+  if (-not (Test-Path -LiteralPath $Path)) { return @{ Accounts = $accounts; Problems = $problems } }
+  $parsed = $null
+  try {
+    $parsed = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($Path))
+  } catch {
+    $problems += "$Path is not JSON: $($_.Exception.Message)"
+    return @{ Accounts = $accounts; Problems = $problems }
+  }
+  $list = $null
+  if ($parsed -is [Management.Automation.PSCustomObject] -and $parsed.PSObject.Properties['accounts']) { $list = $parsed.accounts }
+  if ($null -eq $list) {
+    $problems += "$Path must hold an object with an accounts list"
+    return @{ Accounts = $accounts; Problems = $problems }
+  }
+  foreach ($entry in @($list)) {
+    $name = $null
+    $sid = $null
+    if ($entry -is [Management.Automation.PSCustomObject]) {
+      if ($entry.PSObject.Properties['name']) { $name = $entry.name }
+      if ($entry.PSObject.Properties['sid']) { $sid = $entry.sid }
+    }
+    if (($name -is [string]) -and ($sid -is [string]) -and (Test-AccountNameText $name) -and
+        ($name -notmatch '\\') -and ($sid -match '^S-1-5-21-\d+-\d+-\d+-\d+\z')) {
+      $accounts += [pscustomobject]@{ name = $name; sid = $sid }
+    } else {
+      $problems += "$Path holds an entry that is not a user name and a local account SID"
+    }
+  }
+  return @{ Accounts = $accounts; Problems = $problems }
+}
+
+# The stored accounts first, then any new ones, one entry per SID.
+function Merge-ExcludedAccounts {
+  param([AllowEmptyCollection()] [object[]] $Stored = @(), [AllowEmptyCollection()] [object[]] $Added = @())
+  $out = @()
+  $seen = @{}
+  foreach ($a in (@($Stored) + @($Added))) {
+    if ($null -eq $a -or $seen.ContainsKey([string] $a.sid)) { continue }
+    $seen[[string] $a.sid] = $true
+    $out += $a
+  }
+  return $out
+}
+
+# Written by hand rather than by ConvertTo-Json, whose layout differs between 5.1 and 7, so the
+# same list is always the same bytes and an unchanged list is never rewritten.
+function ConvertTo-ExclusionListText {
+  param([AllowEmptyCollection()] [object[]] $Accounts = @())
+  $lines = @()
+  foreach ($a in @($Accounts)) {
+    $n = ([string] $a.name).Replace('\', '\\').Replace('"', '\"')
+    $lines += ('    { "name": "' + $n + '", "sid": "' + [string] $a.sid + '" }')
+  }
+  if ($lines.Count -eq 0) { return "{`n  `"accounts`": []`n}`n" }
+  return "{`n  `"accounts`": [`n" + ($lines -join ",`n") + "`n  ]`n}`n"
+}
+
+# Returns $true when the file changed. An empty list removes the file.
+function Write-ExclusionList {
+  param([Parameter(Mandatory)] [string] $Path, [AllowEmptyCollection()] [object[]] $Accounts = @())
+  if (@($Accounts).Count -eq 0) {
+    if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Force; return $true }
+    return $false
+  }
+  $text = ConvertTo-ExclusionListText -Accounts $Accounts
+  if ((Test-Path -LiteralPath $Path) -and ([IO.File]::ReadAllText($Path) -ceq $text)) { return $false }
+  [IO.File]::WriteAllText($Path, $text, (New-Object Text.UTF8Encoding($false)))
+  return $true
+}
+
+# The paths every excluded account is denied by name. Built with a literal backslash so the
+# answer is the same on any machine the tests run on.
+function Get-ExclusionTargets {
+  param([Parameter(Mandatory)] [string] $DataRoot, [Parameter(Mandatory)] [string] $SharedRoot)
+  $d = $DataRoot.TrimEnd('\')
+  return @(
+    [pscustomobject]@{ Path = $d; Container = $true }
+    [pscustomobject]@{ Path = "$d\node"; Container = $true }
+    [pscustomobject]@{ Path = "$d\easytier"; Container = $true }
+    [pscustomobject]@{ Path = "$d\node\console-token"; Container = $false }
+    [pscustomobject]@{ Path = $SharedRoot.TrimEnd('\'); Container = $true }
+  )
+}
+
+# The icacls argv for one entry. A folder's entry is inherited by the files and folders in it. The
+# removal takes every Deny entry for that account off that one item, which also clears an entry
+# added by hand before this option existed.
+function Get-ExclusionIcaclsArgs {
+  param([Parameter(Mandatory)] [string] $Path, [Parameter(Mandatory)] [string] $Sid,
+        [bool] $Container = $true, [switch] $Remove)
+  if ($Remove) { return @($Path, '/remove:d', "*$Sid") }
+  if ($Container) { return @($Path, '/deny', "*${Sid}:(OI)(CI)(M)") }
+  return @($Path, '/deny', "*${Sid}:(M)")
+}
+
+# Whether the item already carries the entry this section writes. With -Any, whether it carries
+# any explicit Deny entry for the account at all.
+function Test-ExclusionPresent {
+  param([Parameter(Mandatory)] [string] $Path, [Parameter(Mandatory)] [string] $Sid,
+        [bool] $Container = $true, [switch] $Any)
+  $acl = Get-Acl -LiteralPath $Path
+  foreach ($rule in @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]))) {
+    if ([string] $rule.AccessControlType -ne 'Deny') { continue }
+    if ($rule.IdentityReference.Value -ne $Sid) { continue }
+    if ($Any) { return $true }
+    if (([int] $rule.FileSystemRights -band $script:ExclusionMask) -ne $script:ExclusionMask) { continue }
+    if ($Container) {
+      $want = [int] [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+      if (([int] $rule.InheritanceFlags -band $want) -ne $want) { continue }
+      if ([int] $rule.PropagationFlags -ne 0) { continue }
+    }
+    return $true
+  }
+  return $false
+}
+
+# Every folder and file under $Root whose access list does not inherit, which an inherited Deny
+# never reaches. A link is neither listed nor entered, so the walk cannot be carried outside the
+# tree it was asked about.
+function Get-ProtectedItems {
+  param([Parameter(Mandatory)] [string] $Root)
+  $found = @()
+  $queue = New-Object System.Collections.Generic.Queue[string]
+  $queue.Enqueue($Root)
+  while ($queue.Count -gt 0) {
+    $dir = $queue.Dequeue()
+    foreach ($child in @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue)) {
+      if (($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+      $acl = $null
+      try { $acl = Get-Acl -LiteralPath $child.FullName } catch { Write-Warn "could not read the access list of $($child.FullName): $($_.Exception.Message)" }
+      if ($acl -and $acl.AreAccessRulesProtected) {
+        $found += [pscustomobject]@{ Path = $child.FullName; Container = [bool] $child.PSIsContainer }
+      }
+      if ($child.PSIsContainer) { $queue.Enqueue($child.FullName) }
+    }
+  }
+  return $found
+}
+
+# Everything one account is denied on: the named targets that exist, then every protected item
+# under the data folder, each path once. A target that does not exist yet is left out: the
+# EasyTier folder appears only once the mesh is installed, and the installer runs this again
+# after that.
+function Get-ExclusionItems {
+  param([Parameter(Mandatory)] [string] $DataRoot, [Parameter(Mandatory)] [string] $SharedRoot)
+  $items = @()
+  $seen = @{}
+  $all = @(Get-ExclusionTargets -DataRoot $DataRoot -SharedRoot $SharedRoot)
+  if (Test-Path -LiteralPath $DataRoot) { $all += @(Get-ProtectedItems -Root $DataRoot) }
+  foreach ($t in $all) {
+    if ($seen.ContainsKey($t.Path)) { continue }
+    $seen[$t.Path] = $true
+    if (Test-Path -LiteralPath $t.Path) { $items += $t }
+  }
+  return $items
+}
+
+# Adds the Deny entries. One already in place is left alone, so a second run writes nothing.
+# Returns the number of entries written; throws on the first icacls failure.
+function Set-AccountExclusions {
+  param([AllowEmptyCollection()] [object[]] $Accounts = @(),
+        [Parameter(Mandatory)] [string] $DataRoot, [Parameter(Mandatory)] [string] $SharedRoot)
+  $written = 0
+  if (@($Accounts).Count -eq 0) { return $written }
+  $items = @(Get-ExclusionItems -DataRoot $DataRoot -SharedRoot $SharedRoot)
+  foreach ($a in @($Accounts)) {
+    foreach ($t in $items) {
+      if (Test-ExclusionPresent -Path $t.Path -Sid $a.sid -Container $t.Container) { continue }
+      $r = Invoke-Native -Exe 'icacls.exe' -Arguments (Get-ExclusionIcaclsArgs -Path $t.Path -Sid $a.sid -Container $t.Container)
+      if ($r.ExitCode -ne 0) {
+        throw "icacls exited $($r.ExitCode) while denying $($a.name) on $($t.Path): $(($r.Output | Out-String).Trim())"
+      }
+      Write-Note "  denied $($a.name) on $($t.Path)"
+      $written++
+    }
+  }
+  return $written
+}
+
+# Takes the Deny entries off again. Returns the number of items changed; throws on the first
+# icacls failure.
+function Remove-AccountExclusions {
+  param([AllowEmptyCollection()] [object[]] $Accounts = @(),
+        [Parameter(Mandatory)] [string] $DataRoot, [Parameter(Mandatory)] [string] $SharedRoot)
+  $changed = 0
+  if (@($Accounts).Count -eq 0) { return $changed }
+  $items = @(Get-ExclusionItems -DataRoot $DataRoot -SharedRoot $SharedRoot)
+  foreach ($a in @($Accounts)) {
+    foreach ($t in $items) {
+      if (-not (Test-ExclusionPresent -Path $t.Path -Sid $a.sid -Container $t.Container -Any)) { continue }
+      $r = Invoke-Native -Exe 'icacls.exe' -Arguments (Get-ExclusionIcaclsArgs -Path $t.Path -Sid $a.sid -Container $t.Container -Remove)
+      if ($r.ExitCode -ne 0) {
+        throw "icacls exited $($r.ExitCode) while lifting the entry for $($a.name) on $($t.Path): $(($r.Output | Out-String).Trim())"
+      }
+      Write-Note "  lifted the entry for $($a.name) on $($t.Path)"
+      $changed++
+    }
+  }
+  return $changed
+}
+
+# ---------------------------------------------------------------------------
+# End of the section kept identical in Install-MachineNode.ps1 and Set-ExcludedAccounts.ps1.
+# ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
 # Paths. Every one of them is machine-wide: nothing this script writes lives in a profile,
@@ -432,6 +802,7 @@ $WinSwExe     = Join-Path $ProgramRoot 'sukarfleet-node.exe'
 $WinSwXml     = Join-Path $ProgramRoot 'sukarfleet-node.xml'
 $TrayExe      = Join-Path $ProgramRoot 'sukarfleet-tray.exe'
 
+$DataRoot     = Join-Path $env:ProgramData 'sukarfleet'
 $NodeDir      = Join-Path $env:ProgramData 'sukarfleet\node'
 $StateDir     = Join-Path $NodeDir 'state'
 $SecretsDir   = Join-Path $NodeDir 'secrets'
@@ -446,6 +817,7 @@ $NodeAuthKeys = Join-Path $NodeDir 'authorized_keys'
 $NodeMachineKey = Join-Path $NodeDir 'machine-key.json'
 $StagedSecret = Join-Path $StateDir 'pending-easytier-secret'
 $TaskBackup   = Join-Path $NodeDir 'adopted-task-sukarfleet.xml'
+$ExclusionList = Join-Path $NodeDir 'excluded-accounts.json'
 # Where adoption stages the files it has to READ out of the profile rather than copy into place.
 # Under the node directory, so it carries the node directory's ACL and not the profile's.
 $AdoptStage   = Join-Path $TmpDir 'adopt'
@@ -466,6 +838,7 @@ $SidLocalSvc  = 'S-1-5-19'
 $SafeDirectoryGlob = ($SharedRoot -replace '\\', '/') + '/*'
 
 $PeerList = @($PeerUri -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+$ExcludeList = @(Split-AccountList $ExcludeAccounts)
 
 # ---------------------------------------------------------------------------
 # Source tree
@@ -857,6 +1230,11 @@ function Assert-InstallInput {
       Write-Die "$($pair[0]) '$($pair[1])' holds a character Windows does not allow in a path. Nothing was installed."
     }
   }
+  foreach ($name in $ExcludeList) {
+    if (-not (Test-AccountNameText $name)) {
+      Write-Die "-ExcludeAccounts '$name' is not a Windows account name. Use the local account's name, comma separated for more than one. Nothing was installed."
+    }
+  }
 }
 
 function Test-InstallRefusals {
@@ -939,7 +1317,15 @@ function Test-InstallRefusals {
 
   if ($adopt) { [void] (Get-AdoptionPlan -Task $task -StageDir $StageDir) }
 
-  return @{ Task = $task; Adopt = $adopt; Arch = $arch; ServiceAccount = $account; ServiceSid = $sid }
+  # The accounts to keep out, refused here when one is SYSTEM, Administrators, the service account
+  # or the account running this, so the preflight refuses them before a file is copied. Read
+  # only: WMI and a name lookup.
+  $excluded = Resolve-ExcludedAccounts -Names $ExcludeList -ServiceSid $sid -InstallerSid (Get-CurrentUserSid)
+  if (@($excluded.Problems).Count -gt 0) {
+    Write-Die ('-ExcludeAccounts was refused: ' + (@($excluded.Problems) -join '; ') + '. Nothing was installed.')
+  }
+
+  return @{ Task = $task; Adopt = $adopt; Arch = $arch; ServiceAccount = $account; ServiceSid = $sid; Excluded = @($excluded.Accounts) }
 }
 
 if (-not $Preflight) { Write-Step "sukarfleet machine-wide install on $MachineName" }
@@ -969,6 +1355,7 @@ $doAdopt        = [bool] $Refusals.Adopt
 $arch           = [string] $Refusals.Arch
 $ServiceAccount = [string] $Refusals.ServiceAccount
 $ServiceSid     = [string] $Refusals.ServiceSid
+$NewExclusions  = @($Refusals.Excluded)
 
 $AppDir = Resolve-AppDir
 Write-Step "sukarfleet source at $AppDir"
@@ -1166,6 +1553,43 @@ function Set-SharedRootAcl {
 if (-not (Test-Path -LiteralPath $SharedRoot)) { [void] (New-Item -ItemType Directory -Force -Path $SharedRoot) }
 Set-SharedRootAcl -Sid $ServiceSid
 Write-Step "shared root $SharedRoot (owned by Administrators; the service and every local account can write in it)"
+
+# ---------------------------------------------------------------------------
+# Step 6, continued: accounts kept out
+# ---------------------------------------------------------------------------
+
+# The stored list plus any -ExcludeAccounts this run was given, written back to the node folder,
+# then applied. Called twice: here, as soon as the node folder, the token and the shared root
+# exist, and again after step 11. The second call is the one that reaches the EasyTier folder,
+# which the mesh stage creates, and which it rewrites with inheritance turned off on every run,
+# dropping any entry that was on it. An entry already in place is left alone, so a re-run with
+# nothing new writes nothing.
+function Invoke-AccountExclusion {
+  param([Parameter(Mandatory)] [string] $When)
+  $stored = Read-ExclusionList -Path $ExclusionList
+  if (@($stored.Problems).Count -gt 0) {
+    Write-Die ("the list of excluded accounts could not be read: " + (@($stored.Problems) -join '; ') + ". Fix or delete $ExclusionList, then re-run. Until then the accounts in it may have access again.")
+  }
+  # A stored account is checked again: the service account this run settled on is not
+  # necessarily the one the list was written under.
+  foreach ($a in @($stored.Accounts)) {
+    $why = Get-ExclusionRefusal -Sid $a.sid -ServiceSid $ServiceSid
+    if ($why) { Write-Die "$ExclusionList lists '$($a.name)', which cannot be excluded: $why. Remove it with Set-ExcludedAccounts.ps1 -Remove $($a.name), then re-run." }
+  }
+  $accounts = @(Merge-ExcludedAccounts -Stored @($stored.Accounts) -Added $NewExclusions)
+  if ($accounts.Count -eq 0) { return }
+  if (Write-ExclusionList -Path $ExclusionList -Accounts $accounts) {
+    Write-Step "stored the excluded accounts in $ExclusionList ($(@($accounts | ForEach-Object { $_.name }) -join ', '))"
+  }
+  $written = 0
+  try { $written = Set-AccountExclusions -Accounts $accounts -DataRoot $DataRoot -SharedRoot $SharedRoot }
+  catch { Write-Die "$($_.Exception.Message). The accounts in $ExclusionList may still have access; re-run, or run Set-ExcludedAccounts.ps1 -Reapply." }
+  $names = @($accounts | ForEach-Object { $_.name }) -join ', '
+  if ($written -gt 0) { Write-Step "kept $names out of $DataRoot and $SharedRoot ($written new deny entries, $When)" }
+  else { Write-Note "$names already kept out of $DataRoot and $SharedRoot ($When)" }
+}
+
+Invoke-AccountExclusion -When 'after the shared root'
 
 # ---------------------------------------------------------------------------
 # Step 7: Bun and WinSW, both against the pins
@@ -1801,6 +2225,9 @@ if (-not $SkipMesh) {
   Write-Step "mesh transport service '$MeshServiceName' is $($meshSvc.Status)"
 }
 if (-not $meshRan) { Write-Warn 'carrying on without a confirmed mesh stage.' }
+
+# The mesh stage has just created or rewritten the EasyTier folder with inheritance turned off.
+Invoke-AccountExclusion -When 'after the mesh stage'
 
 # ---------------------------------------------------------------------------
 # Step 12: wait for the mesh address to exist on an interface

@@ -122,6 +122,9 @@ under the installer's elevated token. That is what this design removes.
 /MESHSECRETFILE=<path>  a file holding the network secret, one line
 /SHAREDROOT=<path>      machine-wide only; default C:\AI_Agent
 /ADOPT=1                machine-wide only; adopt the existing per-user node
+/EXCLUDEACCOUNTS=<name>[,<name>]
+                        machine-wide only; local accounts kept out of the node, such as
+                        the account a CI runner runs as (see "The console token")
 /SKIPMESH               the mesh transport is already installed here
 /SKIPTRAY               no tray console; use the browser GUI
 /NOOPEN                 do not open a browser when the install finishes
@@ -148,6 +151,19 @@ That is the ruling, not an oversight: on a machine-wide install, whoever is at t
 operator. The console prompts for the token once and remembers it for the tab; the tray reads
 the file itself and never asks. `SECURITY.md` carries the one `icacls` line that narrows the
 file to a group instead.
+
+If the PC also runs CI as its own local account, keep that account out. Every CI job would
+otherwise be able to read the token, drive the node, and write into the shared root. At install
+time pass `/EXCLUDEACCOUNTS=<name>`, or `-ExcludeAccounts <name>` to `Install-MachineNode.ps1`.
+On a node that is already installed, from an elevated PowerShell:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\sukarfleet\app\install\windows\Set-ExcludedAccounts.ps1" -Add ci-runner
+```
+
+`-Remove <name>` lets the account back in, `-Reapply` puts back any entry someone removed, and no
+switch at all shows the stored list and checks each entry. The list is stored in the node folder,
+and every upgrade applies it again. `SECURITY.md` explains what the entries are.
 
 A per-user install writes no token and asks for none. Nothing changes for it.
 
