@@ -18,6 +18,11 @@
   C:\ProgramData\sukarfleet\node\excluded-accounts.json, and every later install or upgrade applies
   it again. Running -Add or -Reapply twice changes nothing the second time.
 
+  Each excluded account is also blocked from the EasyTier RPC portal, which serves the mesh secret
+  to any local account that asks: two persistent Windows Filtering Platform filters, under the
+  provider and sublayer "sukarfleet excluded accounts", refuse its connections to the portal's
+  loopback port. The port is read from the -r argument the mesh service was registered with.
+
   An account is refused when it is SYSTEM, LocalService, NetworkService, a service account, the
   account the installed node service logs on as, Administrators or another built-in group, the
   account running this, or not a local user. If anything under the data folder cannot be listed or
@@ -25,7 +30,8 @@
   says what the entries are and why each protected folder needs its own.
 
   -Remove takes off every Deny entry for that account on the paths this script manages, which also
-  clears entries added by hand before this script existed. It does not touch the account's access
+  clears entries added by hand before this script existed, and deletes its two filters. When the
+  last account goes, the provider and sublayer go too. It does not touch the account's access
   anywhere else.
 
 .NOTES
@@ -83,6 +89,8 @@ function Test-Elevated {
 #   - the node folder, the EasyTier folder and the console token, by name;
 #   - every other folder or file under the data folder whose access list does not inherit;
 #   - the shared root, inherited by everything under it.
+# It also gets two WFP filters that keep it off the EasyTier RPC portal, described where that part
+# starts below, because the portal is a TCP port and no access list reaches it.
 # The middle two are the trap. The node folder, the EasyTier folder and the token are created
 # with inheritance turned off, so a Deny on the data folder alone reaches none of them. Windows
 # grants Bypass Traverse Checking to everyone, so a user can open a file by its full path
@@ -471,6 +479,393 @@ function Remove-AccountExclusions {
 }
 
 # ---------------------------------------------------------------------------
+# The EasyTier RPC portal
+#
+# EasyTier serves a management portal on loopback, 127.0.0.1:15888 by default, and the portal asks
+# for no credentials. Any local account can point easytier-cli at it: "node config" prints the
+# mesh's network secret, and the connector, port-forward, whitelist and credential commands change
+# the mesh. A Deny entry on a file does nothing here, because this is a TCP connection, and Windows
+# Defender Firewall rules do not filter loopback. The Windows Filtering Platform (WFP) does.
+#
+# Each excluded account gets two persistent WFP filters, one at FWPM_LAYER_ALE_AUTH_CONNECT_V4 and
+# one at _V6. Each blocks a connection when the remote port is the portal's port, the connection is
+# loopback (to 127.0.0.1, ::1 or any of this machine's own addresses), and the connecting process
+# runs as that account. They live under their own provider and sublayer, "sukarfleet excluded
+# accounts", with fixed keys, so nothing else that manages WFP filters deletes them, and they stay
+# across a restart of the services and of the machine. Each filter's key comes from the account's
+# RID and the layer, so a second run finds the filters the first one wrote, and its description
+# names the SID and the port, so a run after the port changed replaces them.
+#
+# The port is read from how the installer registered EasyTier: the -r argument on the mesh
+# service's command line, or the configured rpcAddr when the service is not there yet.
+# ---------------------------------------------------------------------------
+
+$script:RpcBlockProvider = '14d06c5d-8e1b-41b7-8ea1-e9a48d819d76'
+$script:RpcBlockSubLayer = 'ae0b7c7d-2c0a-4f2b-a38a-888067615881'
+$script:RpcBlockKeyPrefix = '74649eda-0efc-44b5-87be-'
+$script:RpcBlockName = 'sukarfleet excluded accounts'
+$script:RpcBlockLayers = @(
+  [pscustomobject]@{ Family = 'IPv4'; Tag = '0004'; Layer = 'c38d57d1-05a7-4c33-904f-7fbceee60e82' }
+  [pscustomobject]@{ Family = 'IPv6'; Tag = '0006'; Layer = '4a72393b-319f-44bc-84c3-ba54dcb3b6b4' }
+)
+
+# The address after -r or --rpc-portal on a service command line, or '' when there is none.
+function Get-RpcPortalAddress {
+  param([AllowEmptyString()] [string] $CommandLine)
+  if ($CommandLine -match '(?:^|\s)(?:-r|--rpc-portal)(?:=|\s+)"?([^\s"]+)') { return $Matches[1] }
+  return ''
+}
+
+# The port in an RPC portal address: '127.0.0.1:15888', '[::1]:15888' or a bare '15888'. 0 when
+# there is no fixed port, as for '0', which makes EasyTier pick one at random.
+function ConvertTo-RpcPortalPort {
+  param([AllowEmptyString()] [string] $Address)
+  $a = $Address.Trim()
+  $p = 0
+  if ($a -match '^\d{1,5}\z') { $p = [int] $a }
+  elseif ($a -match ':(\d{1,5})\z') { $p = [int] $Matches[1] }
+  if ($p -lt 1 -or $p -gt 65535) { return 0 }
+  return $p
+}
+
+# A service's command line as the service manager starts it, or '' when there is no such service.
+# The tests replace this function.
+function Get-ServiceCommandLine {
+  param([Parameter(Mandatory)] [string] $Name)
+  $key = Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$Name" -Name 'ImagePath' -ErrorAction SilentlyContinue
+  if ($key -and $key.PSObject.Properties['ImagePath']) { return [string] $key.ImagePath }
+  return ''
+}
+
+# @{ Port; Source; Problem }. The mesh service's own -r argument wins, because that is where the
+# portal really listens. The configured address is the answer when the service is not registered
+# yet, or was registered without -r.
+function Resolve-RpcPortalPort {
+  param([Parameter(Mandatory)] [string] $ServiceName, [AllowEmptyString()] [string] $ConfiguredAddr = '')
+  $cmd = Get-ServiceCommandLine -Name $ServiceName
+  $addr = ''
+  if ($cmd) { $addr = Get-RpcPortalAddress -CommandLine $cmd }
+  if ($addr) {
+    $port = ConvertTo-RpcPortalPort -Address $addr
+    if ($port -eq 0) { return @{ Port = 0; Source = ''; Problem = "the '$ServiceName' service serves its RPC portal on '$addr', which is not a fixed port, so it cannot be blocked by port" } }
+    return @{ Port = $port; Source = "the -r argument of the '$ServiceName' service"; Problem = '' }
+  }
+  $port = ConvertTo-RpcPortalPort -Address $ConfiguredAddr
+  if ($port -eq 0) { return @{ Port = 0; Source = ''; Problem = "the configured EasyTier RPC address '$ConfiguredAddr' is not a fixed port, so it cannot be blocked by port" } }
+  return @{ Port = $port; Source = "the configured EasyTier RPC address $ConfiguredAddr"; Problem = '' }
+}
+
+# The two filters one account gets, with the key, name and description each one is written with.
+function Get-RpcBlockTargets {
+  param([Parameter(Mandatory)] [string] $Sid, [Parameter(Mandatory)] [int] $Port)
+  $rid = [uint32] ($Sid.Substring($Sid.LastIndexOf('-') + 1))
+  $out = @()
+  foreach ($l in $script:RpcBlockLayers) {
+    $out += [pscustomobject]@{
+      Key         = ('{0}{1}{2:x8}' -f $script:RpcBlockKeyPrefix, $l.Tag, $rid)
+      Layer       = $l.Layer
+      Family      = $l.Family
+      Name        = "$($script:RpcBlockName): EasyTier RPC portal ($($l.Family))"
+      Description = "Blocks $Sid from connecting to loopback port $Port, the EasyTier RPC portal"
+    }
+  }
+  return $out
+}
+
+# The security descriptor FWPM_CONDITION_ALE_USER_ID matches against: a process matches when an
+# access check against it grants FWP_ACTRL_MATCH_FILTER (CC), so it allows that right to the
+# account and to nobody else.
+function Get-RpcBlockUserSddl {
+  param([Parameter(Mandatory)] [string] $Sid)
+  return "O:SYG:SYD:(A;;CC;;;$Sid)"
+}
+
+$script:WfpSource = @'
+using System;
+using System.Runtime.InteropServices;
+
+namespace Sukarfleet {
+  public static class RpcPortalWfp {
+    [StructLayout(LayoutKind.Sequential)] struct DisplayData { public IntPtr name; public IntPtr description; }
+    [StructLayout(LayoutKind.Sequential)] struct ByteBlob { public uint size; public IntPtr data; }
+    [StructLayout(LayoutKind.Sequential)] struct Provider {
+      public Guid providerKey; public DisplayData displayData; public uint flags; public ByteBlob providerData; public IntPtr serviceName;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct SubLayer {
+      public Guid subLayerKey; public DisplayData displayData; public uint flags; public IntPtr providerKey; public ByteBlob providerData; public ushort weight;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct Value { public uint type; public IntPtr value; }
+    [StructLayout(LayoutKind.Sequential)] struct Condition { public Guid fieldKey; public uint matchType; public Value conditionValue; }
+    [StructLayout(LayoutKind.Sequential)] struct Action { public uint type; public Guid filterType; }
+    [StructLayout(LayoutKind.Sequential)] struct Filter {
+      public Guid filterKey; public DisplayData displayData; public uint flags; public IntPtr providerKey; public ByteBlob providerData;
+      public Guid layerKey; public Guid subLayerKey; public Value weight; public uint numFilterConditions; public IntPtr filterCondition;
+      public Action action; public ulong providerContext0; public ulong providerContext1; public IntPtr reserved; public ulong filterId;
+      public Value effectiveWeight;
+    }
+
+    [DllImport("fwpuclnt.dll")] static extern uint FwpmEngineOpen0(IntPtr serverName, uint authnService, IntPtr authIdentity, IntPtr session, out IntPtr engine);
+    [DllImport("fwpuclnt.dll")] static extern uint FwpmEngineClose0(IntPtr engine);
+    [DllImport("fwpuclnt.dll")] static extern uint FwpmTransactionBegin0(IntPtr engine, uint flags);
+    [DllImport("fwpuclnt.dll")] static extern uint FwpmTransactionCommit0(IntPtr engine);
+    [DllImport("fwpuclnt.dll")] static extern uint FwpmTransactionAbort0(IntPtr engine);
+    [DllImport("fwpuclnt.dll")] static extern uint FwpmProviderAdd0(IntPtr engine, ref Provider provider, IntPtr sd);
+    [DllImport("fwpuclnt.dll")] static extern uint FwpmProviderDeleteByKey0(IntPtr engine, ref Guid key);
+    [DllImport("fwpuclnt.dll")] static extern uint FwpmSubLayerAdd0(IntPtr engine, ref SubLayer subLayer, IntPtr sd);
+    [DllImport("fwpuclnt.dll")] static extern uint FwpmSubLayerDeleteByKey0(IntPtr engine, ref Guid key);
+    [DllImport("fwpuclnt.dll")] static extern uint FwpmFilterAdd0(IntPtr engine, ref Filter filter, IntPtr sd, out ulong id);
+    [DllImport("fwpuclnt.dll")] static extern uint FwpmFilterDeleteByKey0(IntPtr engine, ref Guid key);
+    [DllImport("fwpuclnt.dll")] static extern uint FwpmFilterGetByKey0(IntPtr engine, ref Guid key, out IntPtr filter);
+    [DllImport("fwpuclnt.dll")] static extern void FwpmFreeMemory0(ref IntPtr p);
+
+    const uint RPC_C_AUTHN_WINNT = 10;
+    const uint FWP_E_FILTER_NOT_FOUND = 0x80320003;
+    const uint FWP_E_PROVIDER_NOT_FOUND = 0x80320005;
+    const uint FWP_E_SUBLAYER_NOT_FOUND = 0x80320007;
+    const uint FWP_E_ALREADY_EXISTS = 0x80320009;
+    const uint FWP_E_IN_USE = 0x8032000A;
+    const uint FLAG_PERSISTENT = 0x1;
+    const uint FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT = 0x8;
+    const uint FWP_UINT16 = 2;
+    const uint FWP_UINT32 = 3;
+    const uint FWP_SECURITY_DESCRIPTOR_TYPE = 14;
+    const uint FWP_MATCH_EQUAL = 0;
+    const uint FWP_MATCH_FLAGS_ALL_SET = 6;
+    const uint FWP_CONDITION_FLAG_IS_LOOPBACK = 0x1;
+    const uint FWP_ACTION_BLOCK = 0x1001;
+    static readonly Guid CONDITION_IP_REMOTE_PORT = new Guid("c35a604d-d22b-4e1a-91b4-68f674ee674b");
+    static readonly Guid CONDITION_FLAGS = new Guid("632ce23b-5167-435c-86d7-e903684aa80c");
+    static readonly Guid CONDITION_ALE_USER_ID = new Guid("af043a0a-b34d-4f86-979c-c90371af6e66");
+
+    static void Check(uint rc, string what) {
+      if (rc != 0) { throw new InvalidOperationException(string.Format("{0} failed with WFP error 0x{1:X8}", what, rc)); }
+    }
+
+    static IntPtr Open() {
+      IntPtr engine;
+      Check(FwpmEngineOpen0(IntPtr.Zero, RPC_C_AUTHN_WINNT, IntPtr.Zero, IntPtr.Zero, out engine), "opening the filter engine");
+      return engine;
+    }
+
+    // The description of the filter with this key, or null when there is none.
+    public static string GetFilterDescription(Guid key) {
+      IntPtr engine = Open();
+      try {
+        IntPtr p;
+        uint rc = FwpmFilterGetByKey0(engine, ref key, out p);
+        if (rc == FWP_E_FILTER_NOT_FOUND) { return null; }
+        Check(rc, "reading filter " + key);
+        try {
+          Filter f = (Filter) Marshal.PtrToStructure(p, typeof(Filter));
+          string d = Marshal.PtrToStringUni(f.displayData.description);
+          return d == null ? "" : d;
+        } finally { FwpmFreeMemory0(ref p); }
+      } finally { FwpmEngineClose0(engine); }
+    }
+
+    // Writes the provider, the sublayer and one block filter in one transaction. A filter already
+    // under this key is replaced; a provider or sublayer already there is kept.
+    public static void AddBlockFilter(Guid providerKey, Guid subLayerKey, string containerName, Guid key, Guid layerKey,
+                                      string name, string description, ushort port, byte[] userSd) {
+      IntPtr engine = Open();
+      var allocated = new System.Collections.Generic.List<IntPtr>();
+      Func<string, IntPtr> str = delegate (string s) { IntPtr x = Marshal.StringToHGlobalUni(s); allocated.Add(x); return x; };
+      Func<int, IntPtr> mem = delegate (int n) { IntPtr x = Marshal.AllocHGlobal(n); allocated.Add(x); return x; };
+      bool open = false;
+      try {
+        Check(FwpmTransactionBegin0(engine, 0), "starting a WFP transaction");
+        open = true;
+
+        IntPtr providerKeyPtr = mem(16);
+        Marshal.StructureToPtr(providerKey, providerKeyPtr, false);
+
+        Provider prov = new Provider();
+        prov.providerKey = providerKey;
+        prov.displayData.name = str(containerName);
+        prov.displayData.description = str("Filters sukarfleet adds for local accounts kept out of the node");
+        prov.flags = FLAG_PERSISTENT;
+        uint rc = FwpmProviderAdd0(engine, ref prov, IntPtr.Zero);
+        if (rc != FWP_E_ALREADY_EXISTS) { Check(rc, "adding the WFP provider"); }
+
+        SubLayer sub = new SubLayer();
+        sub.subLayerKey = subLayerKey;
+        sub.displayData.name = str(containerName);
+        sub.displayData.description = str("Blocks the local accounts kept out of the sukarfleet node from the EasyTier RPC portal");
+        sub.flags = FLAG_PERSISTENT;
+        sub.providerKey = providerKeyPtr;
+        sub.weight = 0xFFFF;
+        rc = FwpmSubLayerAdd0(engine, ref sub, IntPtr.Zero);
+        if (rc != FWP_E_ALREADY_EXISTS) { Check(rc, "adding the WFP sublayer"); }
+
+        rc = FwpmFilterDeleteByKey0(engine, ref key);
+        if (rc != FWP_E_FILTER_NOT_FOUND) { Check(rc, "replacing filter " + key); }
+
+        IntPtr sdPtr = mem(userSd.Length);
+        Marshal.Copy(userSd, 0, sdPtr, userSd.Length);
+        IntPtr blobPtr = mem(Marshal.SizeOf(typeof(ByteBlob)));
+        ByteBlob blob = new ByteBlob();
+        blob.size = (uint) userSd.Length;
+        blob.data = sdPtr;
+        Marshal.StructureToPtr(blob, blobPtr, false);
+
+        Condition[] conds = new Condition[3];
+        conds[0].fieldKey = CONDITION_IP_REMOTE_PORT;
+        conds[0].matchType = FWP_MATCH_EQUAL;
+        conds[0].conditionValue.type = FWP_UINT16;
+        conds[0].conditionValue.value = new IntPtr((int) port);
+        conds[1].fieldKey = CONDITION_FLAGS;
+        conds[1].matchType = FWP_MATCH_FLAGS_ALL_SET;
+        conds[1].conditionValue.type = FWP_UINT32;
+        conds[1].conditionValue.value = new IntPtr((int) FWP_CONDITION_FLAG_IS_LOOPBACK);
+        conds[2].fieldKey = CONDITION_ALE_USER_ID;
+        conds[2].matchType = FWP_MATCH_EQUAL;
+        conds[2].conditionValue.type = FWP_SECURITY_DESCRIPTOR_TYPE;
+        conds[2].conditionValue.value = blobPtr;
+        int condSize = Marshal.SizeOf(typeof(Condition));
+        IntPtr condPtr = mem(condSize * conds.Length);
+        for (int i = 0; i < conds.Length; i++) {
+          Marshal.StructureToPtr(conds[i], new IntPtr(condPtr.ToInt64() + (long) (i * condSize)), false);
+        }
+
+        Filter f = new Filter();
+        f.filterKey = key;
+        f.displayData.name = str(name);
+        f.displayData.description = str(description);
+        f.flags = FLAG_PERSISTENT | FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT;
+        f.providerKey = providerKeyPtr;
+        f.layerKey = layerKey;
+        f.subLayerKey = subLayerKey;
+        f.numFilterConditions = (uint) conds.Length;
+        f.filterCondition = condPtr;
+        f.action.type = FWP_ACTION_BLOCK;
+        ulong id;
+        Check(FwpmFilterAdd0(engine, ref f, IntPtr.Zero, out id), "adding filter " + key);
+
+        Check(FwpmTransactionCommit0(engine), "committing the WFP transaction");
+        open = false;
+      } finally {
+        if (open) { FwpmTransactionAbort0(engine); }
+        FwpmEngineClose0(engine);
+        foreach (IntPtr x in allocated) { Marshal.FreeHGlobal(x); }
+      }
+    }
+
+    // The sizes of the native structures in this process, so the tests can check the layout:
+    // FWPM_PROVIDER0, FWPM_SUBLAYER0, FWPM_FILTER_CONDITION0 and FWPM_FILTER0.
+    public static int[] Sizes() {
+      return new int[] { Marshal.SizeOf(typeof(Provider)), Marshal.SizeOf(typeof(SubLayer)),
+                         Marshal.SizeOf(typeof(Condition)), Marshal.SizeOf(typeof(Filter)) };
+    }
+
+    // True when a filter was deleted, false when there was none under this key.
+    public static bool DeleteFilter(Guid key) {
+      IntPtr engine = Open();
+      try {
+        uint rc = FwpmFilterDeleteByKey0(engine, ref key);
+        if (rc == FWP_E_FILTER_NOT_FOUND) { return false; }
+        Check(rc, "deleting filter " + key);
+        return true;
+      } finally { FwpmEngineClose0(engine); }
+    }
+
+    // Deletes the sublayer, then the provider, unless something still uses them. True when both
+    // are gone afterwards.
+    public static bool DeleteContainer(Guid providerKey, Guid subLayerKey) {
+      IntPtr engine = Open();
+      try {
+        uint rc = FwpmSubLayerDeleteByKey0(engine, ref subLayerKey);
+        if (rc == FWP_E_IN_USE) { return false; }
+        if (rc != FWP_E_SUBLAYER_NOT_FOUND) { Check(rc, "deleting the WFP sublayer"); }
+        rc = FwpmProviderDeleteByKey0(engine, ref providerKey);
+        if (rc == FWP_E_IN_USE) { return false; }
+        if (rc != FWP_E_PROVIDER_NOT_FOUND) { Check(rc, "deleting the WFP provider"); }
+        return true;
+      } finally { FwpmEngineClose0(engine); }
+    }
+  }
+}
+'@
+
+# Compiles the interop once per process. Only the WFP calls below need it, and the tests replace
+# those, so the section loads on a machine that has no fwpuclnt.dll.
+function Initialize-WfpInterop {
+  if (-not ('Sukarfleet.RpcPortalWfp' -as [type])) { Add-Type -TypeDefinition $script:WfpSource -Language CSharp }
+}
+
+# The description of the filter under this key, or $null when there is none. The tests replace
+# this function, Add-RpcBlockFilter, Remove-RpcBlockFilter and Remove-RpcBlockContainer.
+function Get-RpcBlockFilterDescription {
+  param([Parameter(Mandatory)] [string] $Key)
+  Initialize-WfpInterop
+  return [Sukarfleet.RpcPortalWfp]::GetFilterDescription([guid] $Key)
+}
+
+function Add-RpcBlockFilter {
+  param([Parameter(Mandatory)] [object] $Target, [Parameter(Mandatory)] [string] $Sid, [Parameter(Mandatory)] [int] $Port)
+  Initialize-WfpInterop
+  $sd = New-Object Security.AccessControl.RawSecurityDescriptor((Get-RpcBlockUserSddl -Sid $Sid))
+  $bytes = New-Object byte[] ($sd.BinaryLength)
+  $sd.GetBinaryForm($bytes, 0)
+  [Sukarfleet.RpcPortalWfp]::AddBlockFilter([guid] $script:RpcBlockProvider, [guid] $script:RpcBlockSubLayer, $script:RpcBlockName,
+    [guid] $Target.Key, [guid] $Target.Layer, $Target.Name, $Target.Description, [uint16] $Port, $bytes)
+}
+
+function Remove-RpcBlockFilter {
+  param([Parameter(Mandatory)] [string] $Key)
+  Initialize-WfpInterop
+  return [Sukarfleet.RpcPortalWfp]::DeleteFilter([guid] $Key)
+}
+
+function Remove-RpcBlockContainer {
+  Initialize-WfpInterop
+  return [Sukarfleet.RpcPortalWfp]::DeleteContainer([guid] $script:RpcBlockProvider, [guid] $script:RpcBlockSubLayer)
+}
+
+# Whether the account carries both filters, written for this port.
+function Test-RpcPortalBlock {
+  param([Parameter(Mandatory)] [string] $Sid, [Parameter(Mandatory)] [int] $Port)
+  foreach ($t in @(Get-RpcBlockTargets -Sid $Sid -Port $Port)) {
+    if ([string] (Get-RpcBlockFilterDescription -Key $t.Key) -cne $t.Description) { return $false }
+  }
+  return $true
+}
+
+# Adds the filters. One already written for this account and port is left alone, so a second run
+# writes nothing; one written for another port is replaced. Returns the number of filters written.
+function Set-RpcPortalBlocks {
+  param([AllowEmptyCollection()] [object[]] $Accounts = @(), [Parameter(Mandatory)] [int] $Port)
+  $written = 0
+  foreach ($a in @($Accounts)) {
+    foreach ($t in @(Get-RpcBlockTargets -Sid $a.sid -Port $Port)) {
+      if ([string] (Get-RpcBlockFilterDescription -Key $t.Key) -ceq $t.Description) { continue }
+      try { Add-RpcBlockFilter -Target $t -Sid $a.sid -Port $Port }
+      catch { throw "could not block $($a.name) from the EasyTier RPC portal ($($t.Family)): $($_.Exception.Message)" }
+      Write-Note "  blocked $($a.name) from the EasyTier RPC portal on port $Port ($($t.Family))"
+      $written++
+    }
+  }
+  return $written
+}
+
+# Takes the filters off again, whatever port they were written for. Returns the number deleted.
+# With -Last, also deletes the provider and sublayer once nothing uses them.
+function Remove-RpcPortalBlocks {
+  param([AllowEmptyCollection()] [object[]] $Accounts = @(), [switch] $Last)
+  $deleted = 0
+  foreach ($a in @($Accounts)) {
+    # The key does not depend on the port, so any port finds the filters.
+    foreach ($t in @(Get-RpcBlockTargets -Sid $a.sid -Port 1)) {
+      $gone = $false
+      try { $gone = Remove-RpcBlockFilter -Key $t.Key }
+      catch { throw "could not lift the EasyTier RPC portal block for $($a.name) ($($t.Family)): $($_.Exception.Message)" }
+      if ($gone) { Write-Note "  lifted the EasyTier RPC portal block for $($a.name) ($($t.Family))"; $deleted++ }
+    }
+  }
+  if ($Last) { [void] (Remove-RpcBlockContainer) }
+  return $deleted
+}
+
+# ---------------------------------------------------------------------------
 # End of the section kept identical in Install-MachineNode.ps1 and Set-ExcludedAccounts.ps1.
 # ---------------------------------------------------------------------------
 
@@ -567,6 +962,28 @@ if (-not $SharedRoot) {
 
 $Service = Get-NodeServiceSids
 
+# The mesh service and the RPC address the installer registered, from the node's config, where the
+# installer writes both. Resolved before anything is changed, and only by the modes that add or
+# check the RPC portal block: -Remove lifts the filters by key, whatever port they were written for.
+function Get-RpcPortalPort {
+  $serviceName = 'easytier-fleet'
+  $rpcAddr = '127.0.0.1:15888'
+  $cfg = $null
+  try { $cfg = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText((Join-Path $NodeDir 'config.json'))) }
+  catch { Write-Die "could not read $NodeDir\config.json: $($_.Exception.Message). Nothing was changed." }
+  if ($cfg -and $cfg.PSObject.Properties['easytier'] -and $cfg.easytier) {
+    $et = $cfg.easytier
+    if ($et.PSObject.Properties['serviceName'] -and $et.serviceName) { $serviceName = [string] $et.serviceName }
+    if ($et.PSObject.Properties['rpcAddr'] -and $et.rpcAddr) { $rpcAddr = [string] $et.rpcAddr }
+  }
+  if ($serviceName -notmatch '^[A-Za-z0-9_.-]{1,80}\z') {
+    Write-Die "easytier.serviceName '$serviceName' in $NodeDir\config.json is not a Windows service name. Nothing was changed."
+  }
+  $rpc = Resolve-RpcPortalPort -ServiceName $serviceName -ConfiguredAddr $rpcAddr
+  if ($rpc.Problem) { Write-Die "$($rpc.Problem). Nothing was changed." }
+  return $rpc
+}
+
 $stored = Read-ExclusionList -Path $ExclusionList
 if (@($stored.Problems).Count -gt 0) {
   Write-Die ("the stored list could not be read: " + (@($stored.Problems) -join '; ') + ". Fix or delete $ExclusionList, then run this again. Nothing was changed.")
@@ -602,11 +1019,15 @@ if ($AddList.Count -gt 0) {
   }
   $merged = @(Merge-ExcludedAccounts -Stored $storedAccounts -Added @($resolved.Accounts))
   $accounts = @(Get-AccountsToApply -Accounts $merged)
+  $rpc = Get-RpcPortalPort
   Write-StoredList -Accounts $merged
   $written = 0
   try { $written = Set-AccountExclusions -Accounts $accounts -DataRoot $DataRoot -SharedRoot $SharedRoot }
   catch { Write-Die "$($_.Exception.Message). Run this again with -Reapply once the cause is fixed." }
-  Write-Step "$(@($accounts | ForEach-Object { $_.name }) -join ', ') kept out of $DataRoot and $SharedRoot ($written new deny entries)"
+  $filters = 0
+  try { $filters = Set-RpcPortalBlocks -Accounts $accounts -Port $rpc.Port }
+  catch { Write-Die "$($_.Exception.Message). Run this again with -Reapply once the cause is fixed." }
+  Write-Step "$(@($accounts | ForEach-Object { $_.name }) -join ', ') kept out of $DataRoot and $SharedRoot ($written new deny entries) and off the EasyTier RPC portal on port $($rpc.Port) ($filters new filters)"
   exit 0
 }
 
@@ -634,8 +1055,13 @@ if ($RemoveList.Count -gt 0) {
   try { $changed = Remove-AccountExclusions -Accounts $lift -DataRoot $DataRoot -SharedRoot $SharedRoot }
   catch { Write-Die "$($_.Exception.Message). The stored list was left as it was; run this again once the cause is fixed." }
   $liftSids = @($lift | ForEach-Object { $_.sid })
-  Write-StoredList -Accounts @($storedAccounts | Where-Object { $liftSids -notcontains $_.sid })
-  Write-Step "$(@($lift | ForEach-Object { $_.name }) -join ', ') let back in ($changed items changed). They have the access every local account has."
+  $remaining = @($storedAccounts | Where-Object { $liftSids -notcontains $_.sid })
+  # The last account out also takes the WFP provider and sublayer with it.
+  $filters = 0
+  try { $filters = Remove-RpcPortalBlocks -Accounts $lift -Last:($remaining.Count -eq 0) }
+  catch { Write-Die "$($_.Exception.Message). The stored list was left as it was; run this again once the cause is fixed." }
+  Write-StoredList -Accounts $remaining
+  Write-Step "$(@($lift | ForEach-Object { $_.name }) -join ', ') let back in ($changed items changed, $filters filters deleted). They have the access every local account has."
   exit 0
 }
 
@@ -643,18 +1069,23 @@ if ($Reapply) {
   if ($storedAccounts.Count -eq 0) { Write-Step 'no accounts are stored, so there is nothing to apply'; exit 0 }
   $accounts = @(Get-AccountsToApply -Accounts $storedAccounts)
   if ($accounts.Count -eq 0) { Write-Step 'no stored account can be applied on this run'; exit 0 }
+  $rpc = Get-RpcPortalPort
   $written = 0
   try { $written = Set-AccountExclusions -Accounts $accounts -DataRoot $DataRoot -SharedRoot $SharedRoot }
   catch { Write-Die "$($_.Exception.Message). Run this again once the cause is fixed." }
-  Write-Step "$(@($accounts | ForEach-Object { $_.name }) -join ', ') kept out of $DataRoot and $SharedRoot ($written new deny entries)"
+  $filters = 0
+  try { $filters = Set-RpcPortalBlocks -Accounts $accounts -Port $rpc.Port }
+  catch { Write-Die "$($_.Exception.Message). Run this again once the cause is fixed." }
+  Write-Step "$(@($accounts | ForEach-Object { $_.name }) -join ', ') kept out of $DataRoot and $SharedRoot ($written new deny entries) and off the EasyTier RPC portal on port $($rpc.Port) ($filters new filters)"
   exit 0
 }
 
 # No mode: show the stored list and whether each entry is in place. Reads only.
 if ($storedAccounts.Count -eq 0) {
-  Write-Step "no accounts are excluded on this node. Every local account can read the console token and write $SharedRoot."
+  Write-Step "no accounts are excluded on this node. Every local account can read the console token, write $SharedRoot, and read the mesh secret from the EasyTier RPC portal."
   exit 0
 }
+$rpc = Get-RpcPortalPort
 $items = @()
 try { $items = @(Get-ExclusionItems -DataRoot $DataRoot -SharedRoot $SharedRoot) }
 catch { Write-Die "$($_.Exception.Message). The check is incomplete." }
@@ -668,6 +1099,11 @@ foreach ($a in $storedAccounts) {
     if ($present) { Write-Note "  denied on $($t.Path)" }
     else { Write-Warn "  NOT denied on $($t.Path)"; $missing++ }
   }
+  $blocked = $false
+  try { $blocked = Test-RpcPortalBlock -Sid $a.sid -Port $rpc.Port }
+  catch { Write-Die "could not read the WFP filters: $($_.Exception.Message). The check is incomplete." }
+  if ($blocked) { Write-Note "  blocked from the EasyTier RPC portal on port $($rpc.Port)" }
+  else { Write-Warn "  NOT blocked from the EasyTier RPC portal on port $($rpc.Port)"; $missing++ }
 }
 if ($missing -gt 0) { Write-Warn "$missing entries are missing. Run this again with -Reapply to put them back."; exit 2 }
 exit 0

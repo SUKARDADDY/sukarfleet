@@ -331,7 +331,8 @@ Each excluded account gets an explicit Deny Modify entry, which takes away read 
 `C:\ProgramData\sukarfleet` and on `C:\AI_Agent` (both inherited by everything below that inherits),
 and on every item under `C:\ProgramData\sukarfleet` that does not inherit. If any folder there
 cannot be listed, or any item's access list cannot be read, the command fails and names the paths,
-because the item it could not read may be one that needs an entry.
+because the item it could not read may be one that needs an entry. It is also kept off the EasyTier
+RPC portal, which no access list reaches; see "The EasyTier RPC portal" below.
 
 **The trap: a Deny on the parent folder is not enough.** The `node` and `easytier` folders are created
 with inheritance turned off, and on a real install so was the console token. A Deny on `C:\ProgramData\sukarfleet` reaches
@@ -349,13 +350,55 @@ exclude standard accounts only. And the walk covers protected items under `C:\Pr
 only: a folder inside the shared root whose inheritance you turned off yourself, or a repository
 adopted in place outside the shared root, needs its own entry.
 
+### The EasyTier RPC portal
+
+EasyTier, the mesh transport, serves a management portal on loopback. The installer registers the
+mesh service with `-r 127.0.0.1:15888`. The portal asks for no credentials, so any process that can
+open a TCP connection to that port can drive it with `easytier-cli -p 127.0.0.1:15888`:
+
+- `easytier-cli node config` prints the running config, and the mesh's network secret is in it.
+- `connector`, `port-forward`, `whitelist` and `credential` change the mesh.
+
+**By default every local account on the PC can do this.** Any account that can sign in, and any CI
+job that runs as a local account, can read the network secret and change the mesh. A Deny entry on
+`easytier\fleet.toml` does not help, because the portal hands out what is in the file, and Windows
+Defender Firewall rules do not filter loopback traffic. A leaked secret lets a machine join the mesh
+network. What that alone buys is bounded by "The mesh is not the security boundary" above, but
+replacing the secret means giving every machine in the fleet a new one.
+
+**What the exclusion covers.** Each excluded account also gets two persistent
+Windows Filtering Platform (WFP) filters, one at `FWPM_LAYER_ALE_AUTH_CONNECT_V4` and one at `_V6`. They block a
+connection when the remote port is the portal's port, the connection is loopback (127.0.0.1, ::1 or
+any of the machine's own addresses), and the process runs as that account. The account's
+`easytier-cli` then fails, and a raw connect gets "An attempt was made to access a socket in a way
+forbidden by its access permissions". The filters live under a WFP provider and sublayer of their
+own, both named `sukarfleet excluded accounts`, with fixed keys, so another program that manages
+WFP filters does not remove them. They stay across service restarts and reboots. The same commands
+manage them as manage the Deny entries: `-ExcludeAccounts` at install time, and
+`Set-ExcludedAccounts.ps1` with `-Add`, `-Remove`, `-Reapply`, or no switch to check. Running any of
+them twice changes nothing the second time. The port comes from the `-r` argument the mesh service
+was registered with, or from `easytier.rpcAddr` in the node config when that service is not there
+yet. Every other account keeps its access, and so does the node service, which drives the portal.
+
+On a node that already has excluded accounts, apply the filters with:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\sukarfleet\app\install\windows\Set-ExcludedAccounts.ps1" -Reapply
+```
+
+`netsh wfp show filters` writes every filter to `filters.xml`; search it for
+`sukarfleet excluded accounts`. Two limits. An administrator can delete the filters, as with the Deny
+entries. And an account you do not exclude can still read the secret, which matches the default
+above: every local account is an operator.
+
 ## Known limitations
 
 - **Same-user processes are trusted.** This is the big one; see above.
 - **A machine-wide Windows node is operated by every local account on that PC.** The console
   token is readable by `BUILTIN\Users` by default and one `icacls` line narrows it to a group;
-  the shared root is writable by them too. Exclude CI and service accounts with
-  `-ExcludeAccounts`. See "The machine-wide Windows node" above.
+  the shared root is writable by them too, and any of them can read the mesh's network secret from
+  the EasyTier RPC portal. Exclude CI and service accounts with `-ExcludeAccounts`. See "The
+  machine-wide Windows node" above.
 - **The Windows installer is not signed yet.** SmartScreen warns on a downloaded EXE and there
   is nothing in the file itself that says where it came from. The SHA256 the build prints, and
   the pin recorded in `install/easytier-pins.txt`, are the whole of the check until a signing

@@ -3,7 +3,8 @@
 // Keeping named local accounts out of a machine-wide Windows node: Install-MachineNode.ps1
 // -ExcludeAccounts at install time, Set-ExcludedAccounts.ps1 afterwards. Both carry one section of
 // PowerShell, kept identical, that resolves the names, refuses the accounts that must never be
-// excluded, stores the list, and adds or lifts the Deny entries with icacls.
+// excluded, stores the list, adds or lifts the Deny entries with icacls, and adds or lifts the WFP
+// filters that keep the accounts off the EasyTier RPC portal.
 //
 // No test here can change a Windows access list, so (a) reads the scripts and checks the wiring:
 // the shared section is the same in both, the installer refuses before it writes and applies the
@@ -127,6 +128,63 @@ describe('(a) the installer, the standalone script and the docs agree', () => {
     expect(ISS_TEXT.match(/(?<!function )GetExcludeAccounts\(\)/g)?.length).toBe(2);
   });
 
+  test('the installer blocks the RPC portal wherever it applies the list, on the registered port', () => {
+    const first = at(MACHINE_TEXT, "\nInvoke-AccountExclusion -When 'after the shared root'");
+    const fn = MACHINE_TEXT.slice(at(MACHINE_TEXT, 'function Invoke-AccountExclusion'), first);
+    expect(fn).toContain('$rpc = Resolve-RpcPortalPort -ServiceName $MeshServiceName -ConfiguredAddr $RpcAddr');
+    expect(fn).toContain('Set-RpcPortalBlocks -Accounts $accounts -Port $rpc.Port');
+    // Only the accounts this run may apply, and after the file entries.
+    expect(fn.indexOf('Set-RpcPortalBlocks')).toBeGreaterThan(fn.indexOf('$accounts = @($sorted.Apply)'));
+    expect(fn.indexOf('Set-RpcPortalBlocks')).toBeGreaterThan(fn.indexOf('Set-AccountExclusions'));
+    expect(fn).toContain('if ($rpc.Problem) { Write-Die');
+    // A port that is not fixed is refused with the other refusals, before anything is written.
+    const refusals = MACHINE_TEXT.slice(at(MACHINE_TEXT, 'function Test-InstallRefusals'), at(MACHINE_TEXT, "if (-not $Preflight) { Write-Step"));
+    expect(refusals).toContain('if ($ExcludeList.Count -gt 0 -and (ConvertTo-RpcPortalPort -Address $RpcAddr) -eq 0) {');
+  });
+
+  test('the standalone script adds, lifts, reapplies and checks the RPC portal block', () => {
+    const add = EXCLUDE_TEXT.slice(at(EXCLUDE_TEXT, 'if ($AddList.Count -gt 0) {\n  if ($Service.Problem)'), at(EXCLUDE_TEXT, 'if ($RemoveList.Count -gt 0) {\n'));
+    // The port is resolved before the list is written, so a bad port changes nothing.
+    expect(add.indexOf('$rpc = Get-RpcPortalPort')).toBeGreaterThan(0);
+    expect(add.indexOf('$rpc = Get-RpcPortalPort')).toBeLessThan(add.indexOf('Write-StoredList'));
+    expect(add).toContain('Set-RpcPortalBlocks -Accounts $accounts -Port $rpc.Port');
+    const remove = EXCLUDE_TEXT.slice(at(EXCLUDE_TEXT, 'if ($RemoveList.Count -gt 0) {\n'), at(EXCLUDE_TEXT, 'if ($Reapply) {\n  if ($storedAccounts'));
+    expect(remove).toContain('Remove-RpcPortalBlocks -Accounts $lift -Last:($remaining.Count -eq 0)');
+    expect(remove).not.toContain('Get-RpcPortalPort');
+    expect(remove.indexOf('Remove-RpcPortalBlocks')).toBeLessThan(remove.indexOf('Write-StoredList'));
+    const reapply = EXCLUDE_TEXT.slice(at(EXCLUDE_TEXT, 'if ($Reapply) {\n  if ($storedAccounts'), at(EXCLUDE_TEXT, '# No mode: show the stored list'));
+    expect(reapply).toContain('Set-RpcPortalBlocks -Accounts $accounts -Port $rpc.Port');
+    const check = EXCLUDE_TEXT.slice(at(EXCLUDE_TEXT, '# No mode: show the stored list'));
+    expect(check).toContain('Test-RpcPortalBlock -Sid $a.sid -Port $rpc.Port');
+    // The service name and address come from the node's config, as the installer wrote them.
+    const getPort = EXCLUDE_TEXT.slice(at(EXCLUDE_TEXT, 'function Get-RpcPortalPort'), at(EXCLUDE_TEXT, 'function Get-AccountsToApply'));
+    expect(getPort).toContain("$et.PSObject.Properties['serviceName']");
+    expect(getPort).toContain("$et.PSObject.Properties['rpcAddr']");
+    expect(getPort).toContain('Resolve-RpcPortalPort -ServiceName $serviceName -ConfiguredAddr $rpcAddr');
+  });
+
+  test('the WFP objects have fixed keys of their own, and the interop is C# 5 for Windows PowerShell 5.1', () => {
+    const sec = section(EXCLUDE_TEXT);
+    // Fixed, so a second run finds what the first wrote, and so filters written by an earlier copy
+    // of this section are the managed ones. Another tool's WFP filters use other keys.
+    expect(sec).toContain("$script:RpcBlockProvider = '14d06c5d-8e1b-41b7-8ea1-e9a48d819d76'");
+    expect(sec).toContain("$script:RpcBlockSubLayer = 'ae0b7c7d-2c0a-4f2b-a38a-888067615881'");
+    expect(sec).toContain("$script:RpcBlockKeyPrefix = '74649eda-0efc-44b5-87be-'");
+    expect(sec).toContain("$script:RpcBlockName = 'sukarfleet excluded accounts'");
+    // FWPM_LAYER_ALE_AUTH_CONNECT_V4 and _V6, and the three conditions, as fwpmu.h defines them.
+    expect(sec).toContain("Layer = 'c38d57d1-05a7-4c33-904f-7fbceee60e82'");
+    expect(sec).toContain("Layer = '4a72393b-319f-44bc-84c3-ba54dcb3b6b4'");
+    expect(sec).toContain('new Guid("c35a604d-d22b-4e1a-91b4-68f674ee674b")');
+    expect(sec).toContain('new Guid("632ce23b-5167-435c-86d7-e903684aa80c")');
+    expect(sec).toContain('new Guid("af043a0a-b34d-4f86-979c-c90371af6e66")');
+    // Add-Type under 5.1 compiles with the .NET Framework's C# 5 compiler.
+    const cs = sec.slice(sec.indexOf("$script:WfpSource = @'"), sec.indexOf("'@", sec.indexOf("$script:WfpSource = @'")));
+    expect(cs.length).toBeGreaterThan(1000);
+    for (const newer of ['$"', '?.', '=>', 'nameof(', 'out var ', 'is var ', '??']) {
+      expect({ newer, found: cs.includes(newer) }).toEqual({ newer, found: false });
+    }
+  });
+
   test('the docs give the command and explain the protected-folder trap', () => {
     const security = readFileSync(join(REPO_ROOT, 'SECURITY.md'), 'utf8');
     expect(security).toContain('### Accounts that must not operate the node');
@@ -135,6 +193,11 @@ describe('(a) the installer, the standalone script and the docs agree', () => {
     expect(security).toContain('Bypass Traverse Checking');
     // The default and its reasoning stay.
     expect(security).toContain('on a personal machine every account');
+    // The RPC portal: the exposure by default, and what the exclusion now covers.
+    expect(security).toContain('### The EasyTier RPC portal');
+    expect(security).toContain('node config');
+    expect(security).toContain('Windows Filtering Platform');
+    expect(security).toContain('sukarfleet excluded accounts');
     const readme = readFileSync(join(WIN_DIR, 'README.md'), 'utf8');
     expect(readme).toContain('/EXCLUDEACCOUNTS=<name>[,<name>]');
     expect(readme).toContain('Set-ExcludedAccounts.ps1" -Add ci-runner');
@@ -574,6 +637,152 @@ ${out('@{ missing = $missing; w1 = $w1; text = $text; w2 = $w2; back = $back; ba
     expect(r.w3).toBe(true);
     expect(r.gone).toBe(false);
   }, 30_000);
+
+  test('the RPC portal port is read from the mesh service command line, then from the configured address', async () => {
+    const r = await run(`
+$script:cmd = @{
+  'easytier-fleet' = '"\\\\?\\C:\\Program Files\\EasyTier\\easytier-core.exe" -c C:\\ProgramData\\sukarfleet\\easytier\\fleet.toml -r 127.0.0.1:15888'
+  'moved' = '"C:\\Program Files\\EasyTier\\easytier-core.exe" -c C:\\x.toml --rpc-portal=127.0.0.1:16001'
+  'bare' = 'easytier-core.exe -c C:\\x.toml -r 15999'
+  'v6' = 'easytier-core.exe -r [::1]:15777 -c C:\\x.toml'
+  'norpc' = 'easytier-core.exe -c C:\\x.toml --rpc-portal-whitelist 127.0.0.1/32'
+  'random' = 'easytier-core.exe -c C:\\x.toml -r 0'
+}
+function Get-ServiceCommandLine { param([string] $Name) if ($script:cmd.ContainsKey($Name)) { return $script:cmd[$Name] }; return '' }
+$cases = [ordered]@{}
+foreach ($n in @('easytier-fleet', 'moved', 'bare', 'v6', 'norpc', 'random', 'missing')) { $cases[$n] = Resolve-RpcPortalPort -ServiceName $n -ConfiguredAddr '127.0.0.1:15888' }
+$cases['bad-config'] = Resolve-RpcPortalPort -ServiceName 'missing' -ConfiguredAddr 'localhost'
+$ports = @('127.0.0.1:15888', '[::1]:15888', '15888', '0', '127.0.0.1:0', '127.0.0.1:70000', '', 'x') | ForEach-Object { ConvertTo-RpcPortalPort -Address $_ }
+${out('@{ cases = $cases; ports = $ports }')}`);
+    const c = r.cases;
+    expect(c['easytier-fleet']).toEqual({ Port: 15888, Source: "the -r argument of the 'easytier-fleet' service", Problem: '' });
+    expect(c.moved.Port).toBe(16001);
+    expect(c.bare.Port).toBe(15999);
+    expect(c.v6.Port).toBe(15777);
+    // No -r on the command line, or no service at all: the configured address.
+    expect(c.norpc).toEqual({ Port: 15888, Source: 'the configured EasyTier RPC address 127.0.0.1:15888', Problem: '' });
+    expect(c.missing.Port).toBe(15888);
+    expect(c.random.Port).toBe(0);
+    expect(c.random.Problem).toContain("serves its RPC portal on '0', which is not a fixed port");
+    expect(c['bad-config'].Problem).toContain("'localhost' is not a fixed port");
+    expect(r.ports).toEqual([15888, 15888, 15888, 0, 0, 0, 0, 0]);
+  }, 30_000);
+
+  test('each account gets one filter per address family, keyed by its RID, matched by a descriptor naming only it', async () => {
+    const r = await run(out(`@{
+      targets = @(Get-RpcBlockTargets -Sid 'S-1-5-21-1-2-3-1007' -Port 15888)
+      big = @(Get-RpcBlockTargets -Sid 'S-1-5-21-1-2-3-4294967295' -Port 15888 | ForEach-Object { $_.Key })
+      sddl = (Get-RpcBlockUserSddl -Sid 'S-1-5-21-1-2-3-1007')
+    }`));
+    expect(r.targets).toEqual([
+      {
+        Key: '74649eda-0efc-44b5-87be-0004000003ef', Layer: 'c38d57d1-05a7-4c33-904f-7fbceee60e82', Family: 'IPv4',
+        Name: 'sukarfleet excluded accounts: EasyTier RPC portal (IPv4)',
+        Description: 'Blocks S-1-5-21-1-2-3-1007 from connecting to loopback port 15888, the EasyTier RPC portal',
+      },
+      {
+        Key: '74649eda-0efc-44b5-87be-0006000003ef', Layer: '4a72393b-319f-44bc-84c3-ba54dcb3b6b4', Family: 'IPv6',
+        Name: 'sukarfleet excluded accounts: EasyTier RPC portal (IPv6)',
+        Description: 'Blocks S-1-5-21-1-2-3-1007 from connecting to loopback port 15888, the EasyTier RPC portal',
+      },
+    ]);
+    expect(r.big).toEqual(['74649eda-0efc-44b5-87be-0004ffffffff', '74649eda-0efc-44b5-87be-0006ffffffff']);
+    // FWP_ACTRL_MATCH_FILTER is the CC right; owner and group are there because an access check needs them.
+    expect(r.sddl).toBe('O:SYG:SYD:(A;;CC;;;S-1-5-21-1-2-3-1007)');
+  }, 30_000);
+
+  // A pretend filter engine: filter key to description. The four functions that call fwpuclnt.dll
+  // are replaced, and record what they were asked to do.
+  const FAKE_WFP = String.raw`
+$script:wfp = @{}
+$script:wfpCalls = New-Object System.Collections.Generic.List[string]
+$script:wfpFail = $false
+$script:containerRemoved = 0
+function Get-RpcBlockFilterDescription { param([string] $Key) if ($script:wfp.ContainsKey($Key)) { return $script:wfp[$Key] }; return $null }
+function Add-RpcBlockFilter {
+  param([object] $Target, [string] $Sid, [int] $Port)
+  if ($script:wfpFail) { throw 'adding filter failed with WFP error 0x80320009' }
+  $script:wfpCalls.Add("add $($Target.Key) $Port")
+  $script:wfp[$Target.Key] = $Target.Description
+}
+function Remove-RpcBlockFilter {
+  param([string] $Key)
+  if (-not $script:wfp.ContainsKey($Key)) { return $false }
+  $script:wfpCalls.Add("delete $Key")
+  $script:wfp.Remove($Key)
+  return $true
+}
+function Remove-RpcBlockContainer { $script:containerRemoved++; return ($script:wfp.Count -eq 0) }
+$ci = [pscustomobject]@{ name = 'ci-runner'; sid = 'S-1-5-21-1-2-3-1001' }
+$kid = [pscustomobject]@{ name = 'kid'; sid = 'S-1-5-21-1-2-3-1002' }
+function Take-WfpCalls { $c = @($script:wfpCalls); $script:wfpCalls.Clear(); return ,$c }
+`;
+
+  test('the first run writes two filters per account; the second writes none; a new port replaces them', async () => {
+    const r = await run(`${FAKE_WFP}
+$first = Set-RpcPortalBlocks -Accounts @($ci, $kid) -Port 15888
+$firstCalls = Take-WfpCalls
+$second = Set-RpcPortalBlocks -Accounts @($ci, $kid) -Port 15888
+$secondCalls = Take-WfpCalls
+$present = Test-RpcPortalBlock -Sid $ci.sid -Port 15888
+$otherPort = Test-RpcPortalBlock -Sid $ci.sid -Port 16000
+$moved = Set-RpcPortalBlocks -Accounts @($ci) -Port 16000
+$movedCalls = Take-WfpCalls
+${out('@{ first = $first; firstCalls = $firstCalls; second = $second; secondCalls = $secondCalls; present = $present; otherPort = $otherPort; moved = $moved; movedCalls = $movedCalls; count = $script:wfp.Count }')}`);
+    expect(r.first).toBe(4);
+    expect(r.firstCalls).toEqual([
+      'add 74649eda-0efc-44b5-87be-0004000003e9 15888', 'add 74649eda-0efc-44b5-87be-0006000003e9 15888',
+      'add 74649eda-0efc-44b5-87be-0004000003ea 15888', 'add 74649eda-0efc-44b5-87be-0006000003ea 15888',
+    ]);
+    expect(r.second).toBe(0);
+    expect(r.secondCalls).toEqual([]);
+    expect(r.present).toBe(true);
+    expect(r.otherPort).toBe(false);
+    // Same keys, so the filters for the old port are replaced rather than left behind.
+    expect(r.moved).toBe(2);
+    expect(r.movedCalls).toEqual(['add 74649eda-0efc-44b5-87be-0004000003e9 16000', 'add 74649eda-0efc-44b5-87be-0006000003e9 16000']);
+    expect(r.count).toBe(4);
+  }, 30_000);
+
+  test('lifting deletes only that account\'s filters, a second lift deletes nothing, and the last one out takes the container', async () => {
+    const r = await run(`${FAKE_WFP}
+[void] (Set-RpcPortalBlocks -Accounts @($ci, $kid) -Port 15888)
+[void] (Take-WfpCalls)
+$lifted = Remove-RpcPortalBlocks -Accounts @($kid)
+$liftCalls = Take-WfpCalls
+$containerAfterKid = $script:containerRemoved
+$again = Remove-RpcPortalBlocks -Accounts @($kid)
+$left = @($script:wfp.Keys | Sort-Object)
+$last = Remove-RpcPortalBlocks -Accounts @($ci) -Last
+${out('@{ lifted = $lifted; liftCalls = $liftCalls; containerAfterKid = $containerAfterKid; again = $again; left = $left; last = $last; container = $script:containerRemoved; count = $script:wfp.Count }')}`);
+    expect(r.lifted).toBe(2);
+    expect(r.liftCalls).toEqual(['delete 74649eda-0efc-44b5-87be-0004000003ea', 'delete 74649eda-0efc-44b5-87be-0006000003ea']);
+    expect(r.containerAfterKid).toBe(0);
+    expect(r.again).toBe(0);
+    expect(r.left).toEqual(['74649eda-0efc-44b5-87be-0004000003e9', '74649eda-0efc-44b5-87be-0006000003e9']);
+    expect(r.last).toBe(2);
+    expect(r.container).toBe(1);
+    expect(r.count).toBe(0);
+  }, 30_000);
+
+  test('a filter that cannot be written stops the run and names the account', async () => {
+    const r = await run(`${FAKE_WFP}
+$script:wfpFail = $true
+$msg = ''
+try { [void] (Set-RpcPortalBlocks -Accounts @($ci) -Port 15888) } catch { $msg = $_.Exception.Message }
+${out('@{ msg = $msg }')}`);
+    expect(r.msg).toBe('could not block ci-runner from the EasyTier RPC portal (IPv4): adding filter failed with WFP error 0x80320009');
+  }, 30_000);
+
+  test('the WFP interop compiles, and its structures have the sizes fwpmtypes.h gives them on 64-bit Windows', async () => {
+    const r = await run(`
+Initialize-WfpInterop
+Initialize-WfpInterop
+${out('@{ sizes = [Sukarfleet.RpcPortalWfp]::Sizes(); ptr = [IntPtr]::Size }')}`);
+    // FWPM_PROVIDER0, FWPM_SUBLAYER0, FWPM_FILTER_CONDITION0, FWPM_FILTER0. Every 64-bit target
+    // lays these out the same way, so a mistake in the declarations shows up here.
+    if (r.ptr === 8) expect(r.sizes).toEqual([64, 72, 40, 200]);
+  }, 60_000);
 });
 
 // ---------------------------------------------------------------------------

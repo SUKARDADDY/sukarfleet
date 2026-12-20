@@ -185,11 +185,13 @@ Write-Host '      It is what lets every account on this machine run git in the s
 Write-Host '      That file is not ours to rewrite, and the line is harmless on its own.'
 Write-Host ''
 if (Test-Path -LiteralPath (Join-Path $NodeDir 'excluded-accounts.json')) {
-  Write-Host "    the Deny entries for the accounts listed in $(Join-Path $NodeDir 'excluded-accounts.json')"
-  Write-Host "      They stay on $(Split-Path -Parent $NodeDir), on $SharedRoot and on the protected items"
-  Write-Host '      under them, so those accounts stay out of the data that is left. Re-installing applies'
-  Write-Host '      the list again. To let an account back in, run Set-ExcludedAccounts.ps1 -Remove <name>'
-  Write-Host '      from a copy of install\windows before you delete the data, or icacls <path> /remove:d <name>.'
+  Write-Host "    the Deny entries and WFP filters for the accounts listed in $(Join-Path $NodeDir 'excluded-accounts.json')"
+  Write-Host "      The entries stay on $(Split-Path -Parent $NodeDir), on $SharedRoot and on the protected items"
+  Write-Host '      under them, so those accounts stay out of the data that is left. The filters, named'
+  Write-Host '      "sukarfleet excluded accounts", keep them off the EasyTier RPC portal of the mesh service'
+  Write-Host '      that is left. Re-installing applies the list again. To let an account back in, run'
+  Write-Host '      Set-ExcludedAccounts.ps1 -Remove <name> from a copy of install\windows before you delete'
+  Write-Host '      the data, or icacls <path> /remove:d <name>.'
   Write-Host ''
 }
 Write-Host '    the traverse entries on the profile directories above any repository that was'
