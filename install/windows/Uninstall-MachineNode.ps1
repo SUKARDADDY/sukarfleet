@@ -184,6 +184,14 @@ Write-Host "    the safe.directory line in $SystemGitConfig"
 Write-Host '      It is what lets every account on this machine run git in the shared tree.'
 Write-Host '      That file is not ours to rewrite, and the line is harmless on its own.'
 Write-Host ''
+if (Test-Path -LiteralPath (Join-Path $NodeDir 'excluded-accounts.json')) {
+  Write-Host "    the Deny entries for the accounts listed in $(Join-Path $NodeDir 'excluded-accounts.json')"
+  Write-Host "      They stay on $(Split-Path -Parent $NodeDir), on $SharedRoot and on the protected items"
+  Write-Host '      under them, so those accounts stay out of the data that is left. Re-installing applies'
+  Write-Host '      the list again. To let an account back in, run Set-ExcludedAccounts.ps1 -Remove <name>'
+  Write-Host '      from a copy of install\windows before you delete the data, or icacls <path> /remove:d <name>.'
+  Write-Host ''
+}
 Write-Host '    the traverse entries on the profile directories above any repository that was'
 Write-Host '    adopted in place'
 Write-Host '      One access entry per directory, for the service account, opening the path and'

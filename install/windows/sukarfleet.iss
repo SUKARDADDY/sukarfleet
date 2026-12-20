@@ -261,6 +261,13 @@ begin
   Result := Pick('PEER', PageIdentity.Values[2], '');
 end;
 
+// Machine-wide only, and only from the command line: local accounts to keep out of the node, such
+// as the account a CI runner runs as. Comma separated; the script splits and checks the names.
+function GetExcludeAccounts(): String;
+begin
+  Result := Trim(ParamValue('EXCLUDEACCOUNTS', ''));
+end;
+
 function GetRole(): String;
 begin
   if (not WizardSilent) and PageRole.Values[0] then
@@ -838,6 +845,7 @@ begin
     AddJsonBool(M, 'ShredSecretSource', SecretIsOurs);
   end;
   AddJsonBool(M, 'Adopt', AdoptWanted());
+  if GetExcludeAccounts() <> '' then AddJsonString(M, 'ExcludeAccounts', GetExcludeAccounts());
   AddJsonString(M, 'LogFile', LogPath);
   Result := JsonObject(M);
 end;

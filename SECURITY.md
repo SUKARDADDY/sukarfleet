@@ -299,12 +299,63 @@ is a service account nobody signs in as, so the equivalent sentence is about the
 code running as any local account can read the token, drive the node, and write into the synced
 content the whole fleet receives.
 
+### Accounts that must not operate the node
+
+The default above assumes every account on the PC belongs to a person you trust. A PC that also
+runs CI under its own local account breaks that, for example a GitHub Actions runner that runs as
+`ci-runner`. Every job that runner picks up can read the console token and drive the node (peers,
+audit log, config), and can write synced content that reaches every paired machine. The operators
+group above is all or nothing: it would also cut off family accounts that should keep normal access.
+
+**Exclude CI and service accounts on a machine-wide node.** The installer takes a list of local
+accounts to keep out, and stores it, so every upgrade applies it again:
+
+```powershell
+# At install time (Inno Setup: /EXCLUDEACCOUNTS=ci-runner)
+powershell -NoProfile -ExecutionPolicy Bypass -File .\Install-MachineNode.ps1 -ExcludeAccounts ci-runner ...
+
+# On a node that is already installed, from an elevated PowerShell
+powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\sukarfleet\app\install\windows\Set-ExcludedAccounts.ps1" -Add ci-runner
+```
+
+`Set-ExcludedAccounts.ps1 -Remove ci-runner` lets the account back in, `-Reapply` puts back any entry
+that went missing, and running it with no switch lists the stored accounts and checks each entry.
+More than one name goes comma separated. The list lives in
+`C:\ProgramData\sukarfleet\node\excluded-accounts.json`. SYSTEM, LocalService, NetworkService, any
+service account, the account the node service logs on as (a local user, if the node was installed
+with `-ServiceAccount`), Administrators and other built-in groups, the account running the command,
+and anything that is not a local user are refused. A stored account that has since become the
+account running the command is skipped with a warning rather than applied.
+
+Each excluded account gets an explicit Deny Modify entry, which takes away read as well as write, on
+`C:\ProgramData\sukarfleet` and on `C:\AI_Agent` (both inherited by everything below that inherits),
+and on every item under `C:\ProgramData\sukarfleet` that does not inherit. If any folder there
+cannot be listed, or any item's access list cannot be read, the command fails and names the paths,
+because the item it could not read may be one that needs an entry.
+
+**The trap: a Deny on the parent folder is not enough.** The `node` and `easytier` folders are created
+with inheritance turned off, and on a real install so was the console token. A Deny on `C:\ProgramData\sukarfleet` reaches
+none of them, so `id_sukarfleet_ed25519`, `machine-key.json`, the token and `easytier\fleet.toml`
+stay readable. Windows grants Bypass Traverse Checking to every account, so a user can open a file
+by its full path whenever the file's own access list allows it, whatever the folders above it say.
+That is why the script puts an entry on each protected item by name. The mesh stage rewrites the
+`easytier` folder's access list whenever it writes the mesh config, which drops any entry on it, so
+the installer applies the list again after that stage. If you set this up by hand, run `icacls <path> /deny
+ci-runner:(OI)(CI)(M)` on `C:\ProgramData\sukarfleet`, on `node`, on `easytier` and on
+`C:\AI_Agent`, and `icacls <token> /deny ci-runner:(M)` on the token file.
+
+Two limits. A Deny entry does not stop an administrator, who can take ownership and remove it, so
+exclude standard accounts only. And the walk covers protected items under `C:\ProgramData\sukarfleet`
+only: a folder inside the shared root whose inheritance you turned off yourself, or a repository
+adopted in place outside the shared root, needs its own entry.
+
 ## Known limitations
 
 - **Same-user processes are trusted.** This is the big one; see above.
 - **A machine-wide Windows node is operated by every local account on that PC.** The console
   token is readable by `BUILTIN\Users` by default and one `icacls` line narrows it to a group;
-  the shared root is writable by them too. See "The machine-wide Windows node" above.
+  the shared root is writable by them too. Exclude CI and service accounts with
+  `-ExcludeAccounts`. See "The machine-wide Windows node" above.
 - **The Windows installer is not signed yet.** SmartScreen warns on a downloaded EXE and there
   is nothing in the file itself that says where it came from. The SHA256 the build prints, and
   the pin recorded in `install/easytier-pins.txt`, are the whole of the check until a signing
