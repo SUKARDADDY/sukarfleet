@@ -20,7 +20,7 @@ import type { RunOptions, RunResult } from './util';
 // that local helper: plain WebCrypto ECDSA-P256/SHA-256 over canonicalJson,
 // matching contract item 6 ("gossip envelopes are ECDSA-P256 signed over
 // canonical JSON"). If a shared keys.ts later exists with the same-named
-// exports, node.ts/gitserve.ts can reconcile; this module does not import it.
+// exports, node.ts can reconcile; this module does not import it.
 // ---------------------------------------------------------------------------
 
 const ECDSA_ALG = { name: 'ECDSA', namedCurve: 'P-256' } as const;

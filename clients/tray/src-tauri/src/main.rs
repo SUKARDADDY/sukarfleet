@@ -220,7 +220,6 @@ fn build_menu_model(
             header,
             faults: vec![],
             peers: vec![],
-            repos: vec![],
             // A token this node will not take is not a node to go and start.
             unreachable: blocked.is_none() && out.displayed == TrayState::Unreachable,
             console_url,
@@ -268,9 +267,6 @@ fn build_menu_model(
                 } else {
                     format!("○ {} — offline · last seen {} ago", p.name, age(p.last_seen_ms))
                 };
-                if p.sync_stale {
-                    line.push_str(" · sync stale");
-                }
                 if !p.paired {
                     line.push_str(" · unpaired");
                 }
@@ -283,33 +279,6 @@ fn build_menu_model(
             .map(|p| {
                 let glyph = if p.online { "●" } else { "○" };
                 format!("{glyph} {} — seen {} ago", p.name, age(p.last_seen_ms))
-            })
-            .collect()
-    } else {
-        vec![]
-    };
-
-    let push_ms = snap
-        .status
-        .as_ref()
-        .map(|s| s.self_info.github_push_ok_ms.clone())
-        .unwrap_or_default();
-    let repos: Vec<String> = if let Some(ui) = &snap.ui {
-        ui.repos
-            .iter()
-            .map(|r| {
-                if let Some(err) = &r.sync_error {
-                    let short: String = err.chars().take(60).collect();
-                    return format!("⛔ {} — {}", r.name, short);
-                }
-                let mut line = format!("● {} — sync {}", r.name, age(r.last_sync_ok_ms));
-                if let Some(Some(p)) = push_ms.get(&r.name) {
-                    line.push_str(&format!(" · push {}", age(Some(*p))));
-                }
-                if let Some(c) = &r.last_commit {
-                    line.push_str(&format!(" · {}", &c[..c.len().min(7)]));
-                }
-                line
             })
             .collect()
     } else {
@@ -329,17 +298,12 @@ fn build_menu_model(
         summary.push_str(p);
         summary.push('\n');
     }
-    for r in &repos {
-        summary.push_str(r);
-        summary.push('\n');
-    }
 
     tray::MenuModel {
         state_key,
         header,
         faults,
         peers,
-        repos,
         unreachable: false,
         console_url,
         summary,

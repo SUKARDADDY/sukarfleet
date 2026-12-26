@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// sukarfleet node daemon entry point. Wires config, keys, gossip, sync, health,
-// transport/clock, endpoints and gitserve into one unprivileged Bun process.
+// sukarfleet node daemon entry point. Wires config, keys, gossip, health, the audit
+// log, transport/clock and endpoints into one unprivileged Bun process.
 
 import type {
   AuditEntry,
@@ -9,51 +9,37 @@ import type {
   MeshSecretState,
   PairBundle,
   PeerConfig,
-  RepoConfig,
   GossipEnvelope,
   PresencePayload,
-  PresenceRepoStat,
   PeerView,
   UiAdminLaneView,
   UiState,
 } from './types';
-import { expandHome, loadConfig, patchConfig, persistLegacyMigration, stateDir } from './config';
+import { expandHome, loadConfig, patchConfig, persistLegacyMigration, retiredSyncRepos, stateDir } from './config';
 import { Enrollments } from './enroll';
 import { DEFAULT_REPO_URL, EnrollmentIssuer } from './installer';
 import { atomicWrite, clockDriftMs, drainChildren, log, nowMs, run, sdNotify, readJsonFile } from './util';
 
-import { buildAuthHeader, loadOrCreateMachineKey, writeSecretFile } from './keys';
+import { loadOrCreateMachineKey, writeSecretFile } from './keys';
 import { Gossip } from './gossip';
-import { Syncer } from './syncer';
-import { Health, type HealthSelf, type LocalLogDamage } from './health';
+import { Health, type HealthSelf } from './health';
 import { Transport, ClockSentinel, ReannounceGate, SUSPEND_JUMP_MS } from './transport';
 import * as endpoints from './endpoints';
-import * as derive from './derive';
-import * as gitserve from './gitserve';
-import { join, dirname } from 'node:path';
+import { join } from 'node:path';
 import { networkInterfaces } from 'node:os';
 
 import {
   AuditLog,
-  AUDIT_KIND_JOB_ISSUED,
-  AUDIT_KIND_JOB_EXECUTED,
-  AUDIT_KIND_JOB_EXPIRED,
   AUDIT_KIND_CREDENTIAL_SET,
   AUDIT_KIND_CREDENTIAL_REMOVED,
   AUDIT_KIND_ADMIN_RUN_COMPLETED,
   AUDIT_KIND_ADMIN_RUN_REFUSED,
-  AUDIT_KIND_SYNC_LOCK_REPAIRED,
-  AUDIT_KIND_SYNC_OWN_BRANCH_MERGED,
-  AUDIT_KIND_SYNC_UNPORTABLE_UNTRACKED,
-  flushLocalToUnion,
-  crossCheckAuditLog,
-  loadForkBaseline,
-  loadGapBaseline,
+  checkLocalLog,
   type CrossCheckFlagKind,
 } from './audit';
 import { startMcpServer, type McpDeps, type McpServerHandle } from './mcp';
 import { AccessOnly } from './access';
-import { SyncSetup } from './syncsetup';
+import { PairSetup } from './pairsetup';
 import { readCappedBody, DEFAULT_MAX_BODY_BYTES, BODY_READ_TIMEOUT_MS } from './http';
 
 // --- SSH admin lane wiring ------------------------------------------------
@@ -154,14 +140,9 @@ async function readCappedJson(req: Request): Promise<unknown> {
   return JSON.parse(new TextDecoder().decode(res.bytes));
 }
 
-// Relative filename (inside a repo working tree) sukarfleet's audit-log union file uses by
-// convention (audit.ts's flushLocalToUnion/regenerateUnionLog). Only engaged when the operator
-// has explicitly opted in by listing this exact path in FleetConfig.unionPaths -- config.ts's own
-// contract for which repo paths get union-merged instead of newest-wins on conflict (see
-// syncer.ts). node.ts does not silently rewrite the operator's unionPaths array; it only checks
-// whether this convention name is already present before wiring the flush/cross-check pipeline
-// (closes the audit/safety-pipeline-unwired class without inventing config the operator never set).
-const AUDIT_UNION_RELATIVE_PATH = 'sukarfleet-audit.jsonl';
+// How often this machine re-reads and re-verifies its own audit log (see the audit loop in main). The
+// whole file is parsed each time, which takes about half a second at 20,000 entries.
+const AUDIT_CHECK_INTERVAL_MS = 600_000;
 
 interface LoopHandle {
   stop(): void;
@@ -205,9 +186,8 @@ export function scheduleLoop(name: string, intervalMs: number, fn: () => Promise
   };
 
   // First tick runs immediately: a loop whose first run waits a full interval
-  // races the systemd watchdog when intervalMs >= WatchdogSec (the sync loop
-  // at 120s/120s died exactly at its first-ever tick), and an immediate first
-  // sync/gossip is what the operator expects at startup anyway.
+  // races the systemd watchdog when intervalMs >= WatchdogSec, and an immediate
+  // first gossip is what the operator expects at startup anyway.
   timer = setTimeout(tick, 0);
   (timer as unknown as { unref?: () => void }).unref?.();
 
@@ -222,56 +202,11 @@ export function scheduleLoop(name: string, intervalMs: number, fn: () => Promise
   };
 }
 
-export function schedulePeerSync(repo: RepoConfig, intervalMs: number, deps: {
-  isAdopted: () => boolean;
-  sync: (repo: RepoConfig) => Promise<unknown>;
-  derive: (path: string, opts: { push: false }) => Promise<unknown>;
-}): LoopHandle {
-  return scheduleLoop(`sync:${repo.name}`, intervalMs, async () => {
-    if (!deps.isAdopted()) return;
-    await deps.sync(repo);
-    await deps.derive(repo.path, { push: false });
-  });
-}
-
-async function checkAdopted(repo: RepoConfig, machine: string): Promise<boolean> {
-  const wantBranch = `sync/${machine}`;
-  const res = await run(['git', '-C', repo.path, 'rev-parse', '--abbrev-ref', 'HEAD'], {
-    timeoutMs: 15000,
-  });
-  if (res.code !== 0) {
-    log('warn', 'repo not adopted -- run scripts/cutover.sh', {
-      repo: repo.name,
-      path: repo.path,
-      reason: 'HEAD check failed',
-      stderr: res.stderr.trim(),
-    });
-    return false;
-  }
-  const head = res.stdout.trim();
-  if (head !== wantBranch) {
-    log('warn', 'repo not adopted -- run scripts/cutover.sh', {
-      repo: repo.name,
-      path: repo.path,
-      head,
-      want: wantBranch,
-    });
-    return false;
-  }
-  return true;
-}
-
 // Pure watchdog-freshness predicate, exported so tests/node-exec.test.ts can pin exact boundary
-// behavior without spinning up the daemon. gossipFresh/syncFresh/execFresh below all resolve to
-// this same formula (age strictly less than the window).
+// behavior without spinning up the daemon (age strictly less than the window).
 export function isLoopFresh(nowMsVal: number, lastOkMs: number, windowMs: number): boolean {
   return nowMsVal - lastOkMs < windowMs;
 }
-
-// P3 single-pusher takeover streak threshold: a roamer needs this many CONSECUTIVE syncLoop ticks
-// of anchorDaemonOnline === false before it takes over pushing derive's derived main. Exported so
-// tests IMPORT it rather than re-hardcoding the number the gate actually checks.
-export const TAKEOVER_STREAK = 2;
 
 // Graceful-shutdown budget (see shutdown() in main). Exported so a test can pin the sum against
 // systemd's default TimeoutStopSec rather than trust this comment.
@@ -279,125 +214,6 @@ export const SHUTDOWN_SETTLE_MS = 30_000;
 export const SHUTDOWN_TERM_GRACE_MS = 5_000;
 export const SHUTDOWN_KILL_WAIT_MS = 5_000;
 export const SYSTEMD_DEFAULT_TIMEOUT_STOP_MS = 90_000;
-
-// P3 single-pusher policy (Class A fix). Previously this gate read transport.anchorReachable() --
-// the EasyTier PEER TABLE, a different systemd unit than the anchor's node daemon. That mismatch
-// had two failure modes, both landing on "the fleet loses its single pusher": (1) the anchor
-// daemon dies while the mesh stays up -- the roamer still sees the anchor in the peer table, reads
-// reachable, and nobody ever pushes for the whole outage; (2) a roamer whose anchorReachable()
-// never has a trusted sighting to report (zero configured peers, or an easytier CLI poll that
-// never succeeds) reads null forever, which the old gate treated as "don't take over" forever too.
-//
-// The fix keys the gate on the anchor DAEMON's own heartbeat instead: gossip.getPeerViews' `online`
-// is true only when a signed envelope from that peer arrived within gossipSec x peerOfflineFactor
-// -- direct evidence the daemon process itself is alive and broadcasting, not merely that the mesh
-// transport can see a peer. transport.anchorReachable() is left untouched (health.ts still reads
-// it for the separate anchor-unreachable alarm); this gate no longer consults it at all.
-//
-// anchorDaemonOnline is `null` only when this machine has no configured peers at all --
-// anchorDaemonOnlineFromGossip below returns null exactly then, since gossip.getPeerViews always
-// returns one PeerView per configured peer and `online` on each is a plain boolean, never null.
-//
-// KNOWN HONESTY LIMIT (accepted, bounded): a roamer that takes over on this signal may push its
-// own last-fetched (possibly stale) refs if the mesh itself is also down -- the daemon heartbeat
-// and the transport are different failure axes, and this gate only observes the former. A
-// subsequent successful fetch/merge cycle corrects it.
-//
-// What an earlier version of this comment wrongly waved away as "no dual-pusher risk either way":
-// the takeover signal is receive-side, so an ordinary network change on the ROAMER is enough to
-// stop the anchor's gossip from arriving. The streak reaches TAKEOVER_STREAK and the roamer starts
-// force-pushing a main built from its last-fetched refs while the anchor, perfectly alive, keeps
-// force-pushing its own -- two divergent pushers on one refs/heads/main. Three things bound that
-// now, none of them a change to this gate, which stays pure and unchanged:
-//   1. derive.ts pushes the derived main under --force-with-lease against the last-fetched
-//      refs/remotes/origin/main, so no single push discards a main this machine had not seen: it
-//      is refused and logged. That is a guarantee about one push and nothing more -- every cycle
-//      fetches origin, which refreshes the baseline, so the next lease is valid again.
-//   2. The yield rule, which is the actual defence. Before a roamer takes over for a repo, node.ts
-//      asks derive.originMainMovedByOther: if origin's main now holds a sha this machine did not
-//      push, somebody else is demonstrably pushing, so the roamer stands down for that repo and
-//      resets its streak -- whatever gossip says about the anchor's heartbeat.
-//   3. derive.ts retries a refused push at most derive.MAX_PUSH_RETRIES times and then leaves
-//      origin alone until inputs change, so a machine losing the argument stops arguing.
-//
-// What honestly remains: a roamer whose own inputs change can push ONCE before it observes the
-// other pusher and yields. So during a mesh-only partition main can still alternate a bounded
-// number of times -- one round per roamer input change, not one per tick -- and it stops the moment
-// the roamer sees a main it did not push. It self-heals when the mesh returns and gossip resets the
-// streak. The origin-fetch veto in pushAllowedForRepo is a narrow guard on top of this, not the
-// main defence: see its comment for the exact (small) shape of what it catches.
-export function shouldPushThisTick(
-  role: 'anchor' | 'roamer',
-  anchorDaemonOnline: boolean | null,
-  streak: number,
-): boolean {
-  if (role === 'anchor') return true;
-  // No peers configured at all: there is no anchor to defer to, so this solo machine is its own
-  // pusher -- restores the pre-P3 behavior for that shape of config.
-  if (anchorDaemonOnline === null) return true;
-  return anchorDaemonOnline === false && streak >= TAKEOVER_STREAK;
-}
-
-// Per-repo veto layered on top of shouldPushThisTick, which stays pure and unchanged above. Only a
-// ROAMER that is pushing BECAUSE it read the anchor daemon offline is a takeover, and there are two
-// independent reasons to refuse one for a given repo.
-//
-// originFetchOk === false -- this cycle never reached origin. Worth being honest about how little
-// this catches: the takeover fires whenever the ANCHOR's gossip stops arriving, and in most of
-// those shapes (mesh/EasyTier down, LAN change, VPN, firewall on the mesh port) the roamer still
-// reaches GitHub perfectly well, so this reads true and the takeover stands. It refuses only the
-// roamer that is fully offline -- the one that could not have pushed anyway. It is kept because it
-// costs nothing, and because a machine that cannot see origin is holding a stale lease baseline and
-// has no business trying; it is a narrow guard, not the defence against two pushers.
-//
-// originMovedByOther === true -- origin's main moved under a push this machine did not make. That
-// is direct evidence of another live pusher, and it is the veto that actually bounds the two-pusher
-// window (see shouldPushThisTick's honesty note). node.ts samples derive.originMainMovedByOther
-// after the cycle's fetch on every roamer tick, latches a sighting made while the anchor reads
-// offline, and hands it in here on the tick that would otherwise push, resetting the takeover
-// streak at the call site.
-//
-// Why the ORIGIN fetch and not the fleet-peer fetch: during a genuine anchor outage the
-// fleet-<anchor> fetch fails by construction (the anchor's git server lives inside the daemon that
-// died), so gating on fleet fetches would veto precisely the case takeover exists for.
-//
-// Untouched by design: the anchor (never a takeover), a roamer whose push decision was already
-// false, and a solo roamer with no configured peers (anchorDaemonOnline null, so no anchor was
-// deferred to and nothing was taken over). originFetchOk null means the repo has no origin remote
-// at all -- nothing to fetch, nothing to push to, no reason to veto.
-export function pushAllowedForRepo(
-  role: 'anchor' | 'roamer',
-  push: boolean,
-  anchorDaemonOnline: boolean | null,
-  originFetchOk: boolean | null,
-  originMovedByOther: boolean,
-): boolean {
-  if (!push) return false;
-  if (role !== 'roamer') return true;
-  if (anchorDaemonOnline !== false) return true; // not a takeover
-  if (originFetchOk === false) return false;
-  return !originMovedByOther;
-}
-
-// Reads the anchor daemon's liveness the same way transport.ts's anchorReachable() identifies
-// "the anchor": PeerConfig carries no role marker (see types.ts), and the standard hub-and-spoke
-// topology gives a roamer exactly one peer anyway, so "all configured peers offline in gossip" is
-// treated as anchor-down. Returns null (not false) when there are zero configured peers -- see
-// shouldPushThisTick's null case above.
-export function anchorDaemonOnlineFromGossip(views: readonly { online: boolean }[]): boolean | null {
-  if (views.length === 0) return null;
-  return views.some((v) => v.online);
-}
-
-// Roamer-only debounce layered on top of shouldPushThisTick: the roamer only starts pushing once
-// the anchor-daemon-online signal (anchorDaemonOnlineFromGossip, NOT transport.anchorReachable())
-// has read false for two CONSECUTIVE syncLoop ticks (one lost/racy gossip cycle must not flip who
-// pushes), and yields the instant a tick sees anything else -- true or null resets the streak to
-// zero, not just recovery. The anchor never calls this: its push decision never depends on the
-// streak. Exported so tests/node-exec.test.ts can pin the debounce boundary.
-export function nextAnchorDownStreak(prevStreak: number, anchorDaemonOnlineNow: boolean | null): number {
-  return anchorDaemonOnlineNow === false ? prevStreak + 1 : 0;
-}
 
 // P4 watchdog grace-window arithmetic (Class B fix). Pulled out of watchdogLoop's body so the
 // safety-critical part -- deciding whether THIS tick earns a fresh post-resume grace window -- is
@@ -417,16 +233,15 @@ export function nextWatchdogGrace(prevGraceUntilMs: number, driftMs: number, now
   return prevGraceUntilMs; // merely stale (including driftMs === SUSPEND_JUMP_MS exactly): unchanged
 }
 
-// P4 watchdog suspend-awareness. Fresh marks always ping. Stale marks still ping while nowMs is
-// inside the one-shot post-resume grace window (graceUntilMs) -- granted once by watchdogLoop when
-// its own tick-to-tick clockDriftMs exceeds SUSPEND_JUMP_MS, and never renewed by a later stale
-// tick, so a real wedge that happens to span a suspend still withholds once the grace expires.
-// graceUntilMs of 0 (the pre-jump default) never satisfies nowMs < graceUntilMs, so a daemon that
-// never suspends behaves exactly as before P4. Exported so tests/node-exec.test.ts can pin every
-// boundary without a live loop.
-export function watchdogShouldPing(gossipFresh: boolean, syncFresh: boolean, nowMsVal: number, graceUntilMs: number): boolean {
-  if (gossipFresh && syncFresh) return true;
-  return nowMsVal < graceUntilMs;
+// P4 watchdog suspend-awareness. A fresh gossip mark always pings. A stale one still pings while
+// nowMs is inside the one-shot post-resume grace window (graceUntilMs) -- granted once by
+// watchdogLoop when its own tick-to-tick clockDriftMs exceeds SUSPEND_JUMP_MS, and never renewed by
+// a later stale tick, so a real wedge that happens to span a suspend still withholds once the grace
+// expires. graceUntilMs of 0 (the pre-jump default) never satisfies nowMs < graceUntilMs, so a
+// daemon that never suspends behaves exactly as before P4. Exported so tests/node-exec.test.ts can
+// pin every boundary without a live loop.
+export function watchdogShouldPing(gossipFresh: boolean, nowMsVal: number, graceUntilMs: number): boolean {
+  return gossipFresh || nowMsVal < graceUntilMs;
 }
 
 function isLoopback(server: MinimalServer, req: Request): boolean {
@@ -557,10 +372,6 @@ function localBindAddresses(): string[] {
   return out;
 }
 
-// --- Shape guards for the loopback-only CLI-facing exec routes (see fetchHandler below) --------
-// These mirror execroutes.ts's isSignedJobShape style: cheap, non-throwing structural checks on
-// caller-supplied JSON before it ever reaches jobqueue.ts/membership.ts.
-
 async function main(): Promise<void> {
   const cfg: FleetConfig = await loadConfig();
   // Write the legacy-exec migration into config.json so the migrated values are VISIBLE in the
@@ -582,50 +393,28 @@ async function main(): Promise<void> {
     machine: cfg.machine,
     role: cfg.role,
     port: cfg.nodePort,
-    repos: cfg.repos.map((r) => r.name),
   });
 
-  // Startup adopt check: never sync a repo whose HEAD is not sync/<machine>.
-  const adopted = new Set<string>();
-  const peerSyncLoops = new Map<string, LoopHandle>();
-  for (const repo of cfg.repos) {
-    if (await checkAdopted(repo, cfg.machine)) adopted.add(repo.name);
+  const retired = retiredSyncRepos(cfg);
+  if (retired.length > 0) {
+    log('warn', 'config lists repositories, but Git sync was removed -- they stay on this machine and are not synced', {
+      repos: retired,
+      hint: 'remove "repos" from config.json to silence this. The files and their git history are untouched.',
+    });
   }
 
   const transport = new Transport(cfg);
 
   // Mutable runtime state consulted by /status and the loops below.
-  const selfRepoStats = new Map<string, PresenceRepoStat>();
-  const githubPushOkMs = new Map<string, number | null>();
-  for (const repo of cfg.repos) {
-    selfRepoStats.set(repo.name, {
-      lastSyncOkMs: null,
-      lastCommit: null,
-      syncError: adopted.has(repo.name) ? null : 'not adopted -- run scripts/cutover.sh',
-    });
-    githubPushOkMs.set(repo.name, null);
-  }
-
   // Initialized to boot time, not 0: "hasn't been due yet" must read as fresh,
   // or the watchdog starves before a slow first cycle can complete.
   let gossipLoopOkMs = nowMs();
-  let syncLoopOkMs = nowMs();
-  // Set by shutdown() below. Up here because the sync loop reads it between repos: a tick that is
-  // mid-way through the repo list when SIGTERM lands finishes the repo it is on and starts no other.
+  // Set by shutdown() below, so a second signal does not start a second shutdown.
   let shuttingDown = false;
   let lastTransportSummary: unknown = null;
   let lastTransportRestartOk: boolean | null = null;
   const reannounceGate = new ReannounceGate();
   let lastReannounce: { atMs: number; silentPeers: string[]; ok: boolean } | null = null;
-  // P3 single-pusher takeover debounce (nextAnchorDownStreak); consulted for the roamer role only,
-  // stays 0 and unused on the anchor.
-  let anchorDownStreak = 0;
-  // Per-repo latch for the yield rule: a foreign push sighted on a tick that was not going to push
-  // must not be forgotten by the time the streak makes this roamer a pusher, or a mesh-only
-  // partition in which the anchor pushes on the "wrong" tick slips past the rule. Latched only
-  // while the anchor reads offline in gossip and cleared the moment it reads online, so a push the
-  // anchor made during a healthy period can never surface later as a false yield.
-  const foreignPushSeen = new Map<string, boolean>();
   // P4 watchdog suspend-awareness. watchdogLoop keeps its OWN mono/wall baseline -- deliberately
   // separate from clockSentinel's, which only resets on a detected jump -- so it always measures
   // drift since the immediately preceding tick, not since the last resume. graceUntilMs is 0 until
@@ -669,18 +458,13 @@ async function main(): Promise<void> {
     const flags: string[] = [];
     if (!clockSentinel.isClockVetted()) flags.push('clock-unvetted');
     if (lastTransportRestartOk === false) flags.push('transport-restart-failed');
-    const repos: Record<string, PresenceRepoStat> = {};
-    for (const [name, stat] of selfRepoStats) repos[name] = stat;
-    const pushMs: Record<string, number | null> = {};
-    for (const [name, ms] of githubPushOkMs) pushMs[name] = ms;
-    return { repos, githubPushOkMs: pushMs, clockMs: nowMs(), flags };
+    return { repos: {}, githubPushOkMs: {}, clockMs: nowMs(), flags };
   }
 
   const gossip = new Gossip(cfg, key, buildPresencePayload);
   await gossip.restore();
 
-  // The audit log. The admin lane records every call, refusal and pairing into it, and the sync
-  // lane every repair it makes on its own (which is why it is built here, ahead of the Syncer).
+  // The audit log. The admin lane records every call, refusal and pairing into it.
   // Every entry this machine appends carries `prev`, so its run is hash-chained from its genesis
   // forward: an entry edited or replaced after that genesis is detectable, trailing truncation of
   // the newest entries is not (see audit.ts's crossCheckAuditLog). Construction touches no disk and opens no
@@ -695,84 +479,7 @@ async function main(): Promise<void> {
     return all.slice(-limit).reverse();
   };
 
-  // A failed append degrades to a log line: the repair it records has already happened, and losing
-  // the bookkeeping must not cost the cycle that made it.
-  const auditSyncRepair = async (kind: string, detail: Record<string, unknown>): Promise<void> => {
-    try {
-      await auditAppend(kind, detail);
-    } catch (err) {
-      log('error', 'audit: could not record a sync repair', { kind, error: String(err) });
-    }
-  };
-
-  const syncer = new Syncer(cfg, {
-    machineKey: key,
-    isClockVetted: () => clockSentinel.isClockVetted(),
-    // Watchdog progress mark per completed git/postMerge step: every step is
-    // individually time-bounded (util.runBytes SIGKILL-escalates and never awaits
-    // pipe EOF unboundedly), so a completing step is honest liveness. Per-repo
-    // marking alone starves the watchdog when one repo's cycle legitimately runs
-    // long (push retries + backoff against a dead network ~5min > freshness window).
-    onStep: () => {
-      syncLoopOkMs = nowMs();
-    },
-    onRepoStat: (repoName, stat) => selfRepoStats.set(repoName, stat),
-    onGithubPush: (repoName, okMs) => githubPushOkMs.set(repoName, okMs),
-    onGithubPushNotApplicable: (repoName) => githubPushOkMs.delete(repoName),
-    onConflictArtifact: (repoName, path) => {
-      log('warn', 'sync: losing side of a conflict preserved as an artifact', { repo: repoName, path });
-    },
-    // No notification of its own: the repair is what makes the repo's self-sync-error fault go
-    // away, and health.ts already announces a cleared fault ("recovered — ... cleared"). Telling
-    // the operator twice about one event trains them to read neither.
-    onIndexRepaired: (repoName, quarantinedTo) => {
-      log('warn', 'sync: corrupt git index rebuilt from HEAD', { repo: repoName, quarantinedTo });
-    },
-    onObjectsRepaired: (repoName, quarantinedTo, recoveredFrom) => {
-      log('warn', 'sync: empty git objects refetched', { repo: repoName, quarantinedTo, recoveredFrom });
-    },
-    // Silent by design, like the two above, and audited on top: these fire with nobody watching,
-    // and an operator asking "why did that repo stall for ten minutes" finds the answer in fleet.tail.
-    onLockRepaired: async (repoName, repair) => {
-      await auditSyncRepair(AUDIT_KIND_SYNC_LOCK_REPAIRED, { repo: repoName, ...repair });
-    },
-    onOwnBranchMerged: async (repoName, detail) => {
-      await auditSyncRepair(AUDIT_KIND_SYNC_OWN_BRANCH_MERGED, { repo: repoName, ...detail });
-    },
-    onUnportableUntracked: async (repoName, paths) => {
-      await auditSyncRepair(AUDIT_KIND_SYNC_UNPORTABLE_UNTRACKED, {
-        repo: repoName,
-        count: paths.length,
-        paths: paths.slice(0, 50),
-      });
-    },
-  });
-
   const health = new Health(cfg);
-
-  function startPeerSync(repo: RepoConfig): void {
-    if (!repo.peerOnly || peerSyncLoops.has(repo.name)) return;
-    peerSyncLoops.set(repo.name, schedulePeerSync(repo, cfg.intervals.syncSec * 1000, {
-      isAdopted: () => adopted.has(repo.name),
-      sync: (r) => syncer.syncOnce(r),
-      derive: async (path, opts) => {
-        const result = await derive.updateMain(path, opts);
-        syncLoopOkMs = nowMs();
-        return result;
-      },
-    }));
-  }
-
-  // Point the fleet-<peer> remotes at each peer's git-over-HTTP endpoint so fetchAll has
-  // something to fetch from; without this, cross-machine convergence never happens.
-  for (const repo of cfg.repos) {
-    if (!adopted.has(repo.name)) continue;
-    try {
-      await syncer.ensureFleetRemotes(repo);
-    } catch (err) {
-      log('error', 'ensureFleetRemotes failed', { repo: repo.name, error: String(err) });
-    }
-  }
 
   // Publish our endpoint file and attempt an initial clock vet before serving traffic.
   // Steady-state re-vetting (the transport loop, below) is the only other place this is
@@ -786,8 +493,7 @@ async function main(): Promise<void> {
 
   // --- SSH admin lane -----------------------------------------------------
   // Everything below is constructed unconditionally; see the import block's note. The only
-  // structural coupling to the rest of main() is that
-  // applyPeer mutates cfg.peers in place and re-runs syncer.ensureFleetRemotes -- every other
+  // structural coupling to the rest of main() is that applyPeer mutates cfg.peers in place -- every
   // consumer reads cfg.peers at call time, so a pair takes effect without a restart.
   const bootMs = nowMs();
 
@@ -871,18 +577,15 @@ async function main(): Promise<void> {
   // load-bearing, and the ordering invariant is a trust one, not a convenience one:
   //   1. config.json, through patchConfig -- it validates BEFORE it writes, so a bundle that would
   //      produce an unloadable config leaves the file byte-identical and this throws instead;
-  //   2. the in-memory cfg.peers array, which gossip.ts/gitserve.ts/execroutes.ts/syncer.ts all
-  //      read at call time, so the pair is live with no restart;
+  //   2. the in-memory cfg.peers array, which every consumer reads at call time, so the pair is
+  //      live with no restart;
   //   3. known_hosts (pinHostKeys) -- it reads cfg.peers for the peer's port and sshHost override,
   //      so it must run after step 2;
   //   4. authorized_keys (writeAuthorizedKey) LAST. It is the grant that lets the peer open a
   //      root-capable channel into this machine, and every check that grant relies on -- including
   //      the pin from step 3 -- must already be on disk when it lands. The most-trusting,
   //      least-reversible step goes last, never before what it depends on.
-  //   5. the git remotes, per syncer.ensureFleetRemotes's own "re-run me when peers change"
-  //      contract. Best-effort and outside the rollback: a stale remote costs a sync cycle, not
-  //      trust.
-  // Steps 1-4 are wrapped: any throw restores the pre-call state and rethrows, so pairing.ts's 500
+  // All four are wrapped: any throw restores the pre-call state and rethrows, so pairing.ts's 500
   // ("nothing was paired") is true rather than a description of a half-trusted machine.
   async function applyPeer(bundle: PairBundle): Promise<void> {
     const priorPeer = cfg.peers.find((p) => p.name === bundle.machine) ?? null;
@@ -948,15 +651,6 @@ async function main(): Promise<void> {
         error: String(err),
       });
     });
-
-    for (const repo of cfg.repos) {
-      if (!adopted.has(repo.name)) continue;
-      try {
-        await syncer.ensureFleetRemotes(repo);
-      } catch (err) {
-        log('error', 'admin: ensureFleetRemotes after pairing failed', { repo: repo.name, error: String(err) });
-      }
-    }
   }
 
   // Undo for a failed applyPeer. The SSH files are cleared with revokePeer rather than restored to
@@ -1248,7 +942,6 @@ async function main(): Promise<void> {
   async function buildUiState(): Promise<UiState> {
     const now = nowMs();
     const views = new Map(gossip.getPeerViews(now).map((p) => [p.name, p]));
-    const presence = buildPresencePayload();
     const healthState = await health.getState();
     const credential = await secrets.status(cfg);
     const trust = await sshAdmin.trust().catch(() => null);
@@ -1276,23 +969,12 @@ async function main(): Promise<void> {
           nodePort: p.nodePort,
           online: view?.online ?? false,
           lastSeenMs: view?.lastSeenMs ?? null,
-          // A peer we have never heard from is stale, not fresh -- same default the health loop uses.
-          syncStale: view?.syncStale ?? true,
           paired: p.publicKeyJwk !== null,
           sshHost: p.sshHost ?? null,
           sshFallbackHost: p.sshFallbackHost ?? null,
         };
       }),
-      repos: cfg.repos.map((r) => {
-        const stat = presence.repos[r.name];
-        return {
-          name: r.name,
-          path: r.path,
-          lastSyncOkMs: stat?.lastSyncOkMs ?? null,
-          lastCommit: stat?.lastCommit ?? null,
-          syncError: stat?.syncError ?? null,
-        };
-      }),
+      repos: [],
       faults: healthState.faults.map((f) => ({
         key: f.key,
         faultClass: f.faultClass,
@@ -1418,17 +1100,7 @@ async function main(): Promise<void> {
       adminRun: (req) => sshAdmin.runAdmin(req),
       adminStatus: () => sshAdmin.status(),
       access: new AccessOnly({ cfg, auditAppend: adminAuditAppend }),
-      syncSetup: new SyncSetup({
-        cfg, pairing, syncer, auditAppend,
-        activateRepo: (repo) => {
-          selfRepoStats.set(repo.name, { lastSyncOkMs: null, lastCommit: null, syncError: null });
-          adopted.add(repo.name);
-          cfg.repos.push(repo);
-          startPeerSync(repo);
-        },
-        status: () => ({ machine: cfg.machine, clockVetted: clockSentinel.isClockVetted(),
-          repos: cfg.repos.map((repo) => ({ ...repo, ...selfRepoStats.get(repo.name) })) }),
-      }),
+      pairSetup: new PairSetup({ cfg, pairing, auditAppend }),
       tokenCheck,
     },
     { port: cfg.mcpPort },
@@ -1471,8 +1143,6 @@ async function main(): Promise<void> {
           clockVetted: clockSentinel.isClockVetted(),
           transport: lastTransportSummary,
           meshRoutes: { unrouted: transport.unroutedPeers(), lastReannounce },
-          repos: presence.repos,
-          githubPushOkMs: presence.githubPushOkMs,
           flags: presence.flags,
         },
         peers: gossip.getPeerViews(nowMs()),
@@ -1492,8 +1162,8 @@ async function main(): Promise<void> {
     // The SSH admin lane's GUI, its JSON API, and the mesh-reachable POST /pair/hello
     // (p3-ssh-admin). One line by design: UiRoutes owns /ui, /api/ui/ and /pair/ wholesale and
     // returns null for anything outside them, so it can neither shadow nor be shadowed by any
-    // branch above or below -- the prefixes are disjoint from /gossip, /status, /health, /exec/*
-    // and /git/*, which makes the position of this line a readability choice, not a semantic one.
+    // branch above or below -- the prefixes are disjoint from /gossip, /status, /health and
+    // /exec/*, which makes the position of this line a readability choice, not a semantic one.
     const uiRes = await uiRoutes.handle(req, srv);
     if (uiRes) return uiRes;
 
@@ -1516,19 +1186,10 @@ async function main(): Promise<void> {
       });
     }
 
-    if (url.pathname.startsWith('/git/')) {
-      try {
-        return await gitserve.handleGitRequest(req, cfg, url.pathname);
-      } catch (err) {
-        log('error', 'gitserve request failed', { error: String(err), path: url.pathname });
-        return new Response('internal error', { status: 500 });
-      }
-    }
-
     return new Response('not found', { status: 404 });
   }
 
-  // Peer-facing surfaces (/gossip, /git) are bound to the mesh interface only, not every
+  // Peer-facing surfaces (/gossip, /pair/hello) are bound to the mesh interface only, not every
   // interface on the host; /status additionally gets a dedicated loopback-only listener so
   // the CLI (which always dials 127.0.0.1) keeps working without widening the peer surface.
   //
@@ -1579,222 +1240,49 @@ async function main(): Promise<void> {
     gossipLoopOkMs = now;
   });
 
-  // Picks the single repo the audit union file may be flushed into, or null to skip flushing.
-  //
-  // Fail-closed by design, and warns exactly once per condition rather than every cycle. The
-  // audit union file is per-machine and divergent by construction, so the repo carrying it MUST
-  // have a postMerge entry that re-runs the union regenerator; without one, syncer.ts throws on
-  // the first add/add conflict and that repo's sync loop wedges forever. Refusing to flush costs
-  // only the git-shared copy of the audit log (the authoritative one still accumulates in
-  // stateDir()); flushing into an unprepared repo costs the whole sync lane.
-  // Verdict of the last audit cross-check, fed to health.ts. `undefined` until the first check
-  // runs -- an absent verdict raises nothing, exactly like an absent `admin` block.
+  // Verdict of the last check of this machine's audit log, fed to health.ts. `undefined` until the
+  // first check finishes -- an absent verdict raises nothing, exactly like an absent `admin` block.
   let auditIntegrity: HealthSelf['auditIntegrity'];
   // Digests of entries already known to verify. Entries are immutable once signed, so this only
   // ever saves work; anything whose bytes differ is a different entry and gets checked. Lives for
   // the daemon's lifetime, so a restart re-verifies the whole log from scratch.
   const auditVerifiedDigests = new Set<string>();
 
-  // The signers this machine will accept audit entries from: itself, plus every peer that has
-  // completed enrolment. A machine absent here has its entries flagged `unverifiable-signer`
-  // rather than trusted -- crossCheckAuditLog fails closed, and so does this.
-  function auditSignerKeys(): Record<string, JsonWebKey> {
-    const keys: Record<string, JsonWebKey> = { [cfg.machine]: key.publicKeyJwk };
-    for (const peer of cfg.peers) if (peer.publicKeyJwk) keys[peer.name] = peer.publicKeyJwk;
-    return keys;
-  }
-
-  // Verifies every signature in the regenerated union file and reports what is wrong with it.
-  //
-  // Reads only -- it never rewrites, quarantines or drops a line. That is deliberate: the union
-  // file is git-synced, so deleting a line here would propagate the deletion to every machine, and
-  // a tampered log that is loudly flagged is worth more than a quietly repaired one. Equally, it
-  // must never throw: wedging the sync loop over a bad audit line would turn a forensics problem
-  // into an outage.
-  async function crossCheckFlushedEntries(
-    entries: AuditEntry[],
-    localLog: LocalLogDamage,
-  ): Promise<HealthSelf['auditIntegrity']> {
-    const report = await crossCheckAuditLog(entries, {
-      nowMs: nowMs(),
-      publicKeyJwkByMachine: auditSignerKeys(),
-      acceptedForkFingerprints: await loadForkBaseline(),
-      acceptedGapFingerprints: await loadGapBaseline(),
-      verifiedDigests: auditVerifiedDigests,
-    });
-    const count = (kind: CrossCheckFlagKind): number => report.flags.filter((f) => f.kind === kind).length;
-    const verdict = {
-      invalidSignatures: count('signature-invalid'),
-      unverifiableSigners: count('unverifiable-signer'),
-      unacceptedForks: count('seq-fork'),
-      seqGaps: count('seq-gap'),
-      chainBreaks: count('chain-broken'),
-      localLog,
-    };
-    if (report.flags.length > 0) {
-      log('error', 'audit: cross-check found problems in the replicated log', {
-        ...verdict,
-        // Details name machines, seqs and kinds -- never an argv, which an audit detail can carry.
-        examples: report.flags.slice(0, 5).map((f) => `${f.kind}: ${f.detail}`),
+  // Reads only, and must never throw past its own loop: a bad audit line is a finding for a human,
+  // not a reason for the daemon to stop doing its job.
+  const auditLoop = scheduleLoop('audit', AUDIT_CHECK_INTERVAL_MS, async () => {
+    try {
+      const report = await checkLocalLog(cfg.machine, key.publicKeyJwk, {
+        nowMs: nowMs(),
+        verifiedDigests: auditVerifiedDigests,
       });
-    } else {
-      log('debug', 'audit: cross-check clean', { entries: entries.length, cached: auditVerifiedDigests.size });
-    }
-    return verdict;
-  }
-
-  let auditRepoWarned = false;
-  function resolveAuditRepo(): RepoConfig | null {
-    const name = cfg.admin.auditRepo;
-    if (!name) {
-      if (!auditRepoWarned) {
-        auditRepoWarned = true;
-        log('warn', 'audit: union path opted into unionPaths but admin.auditRepo is unset -- not flushing', {
-          hint: 'set admin.auditRepo to the repo whose postMerge regenerates the audit union file',
+      if (report.damage.malformedLines > 0) {
+        log('error', 'audit: local log contains unreadable bytes -- entries may have been lost', { ...report.damage });
+      }
+      const count = (kind: CrossCheckFlagKind): number => report.flags.filter((f) => f.kind === kind).length;
+      const verdict = {
+        invalidSignatures: count('signature-invalid'),
+        unacceptedForks: count('seq-fork'),
+        seqGaps: count('seq-gap'),
+        chainBreaks: count('chain-broken'),
+        localLog: report.damage,
+      };
+      if (report.flags.length > 0) {
+        log('error', 'audit: found problems in the local log', {
+          ...verdict,
+          // Details name machines, seqs and kinds -- never an argv, which an audit detail can carry.
+          examples: report.flags.slice(0, 5).map((f) => `${f.kind}: ${f.detail}`),
         });
+      } else {
+        log('debug', 'audit: local log clean', { entries: report.entries, cached: auditVerifiedDigests.size });
       }
-      return null;
+      auditIntegrity = verdict;
+    } catch (err) {
+      // Deliberately does NOT clear auditIntegrity: a check that failed is a reason to keep showing
+      // the last verdict, not to silently retract a forgery alarm.
+      log('error', 'audit: check failed', { error: String(err) });
     }
-    const repo = cfg.repos.find((r) => r.name === name);
-    if (!repo || !adopted.has(repo.name)) {
-      if (!auditRepoWarned) {
-        auditRepoWarned = true;
-        log('warn', 'audit: admin.auditRepo names a repo that is not configured/adopted -- not flushing', { auditRepo: name });
-      }
-      return null;
-    }
-    const hasRegenerator = (repo.postMerge ?? []).some((argv) =>
-      argv.some((tok) => tok.includes('audit') && (tok.includes('regen') || tok.includes('union'))),
-    );
-    if (!hasRegenerator) {
-      if (!auditRepoWarned) {
-        auditRepoWarned = true;
-        log('error', 'audit: admin.auditRepo has no postMerge audit-union regenerator -- refusing to flush (would wedge sync on the first conflict)', {
-          auditRepo: repo.name,
-        });
-      }
-      return null;
-    }
-    return repo;
-  }
-
-  const syncLoop = scheduleLoop('sync', cfg.intervals.syncSec * 1000, async () => {
-    if (!clockSentinel.isClockVetted()) {
-      log('info', 'sync loop: clock unvetted, holding commits/merges this cycle', {
-        machine: cfg.machine,
-      });
-    }
-    // Audit git-flush. Copies this machine's local entries into the union file inside a synced
-    // repo, gated only on the operator having opted that file into cfg.unionPaths -- node.ts does
-    // not silently invent that config (see AUDIT_UNION_RELATIVE_PATH).
-    //
-    // Deliberately OUTSIDE the per-repo loop, and flushed to exactly ONE repo. This block used to
-    // sit inside the loop, so it wrote the union file into EVERY adopted repo -- each copy holding
-    // only that machine's own entries, i.e. divergent by construction. On the first add/add
-    // conflict a repo with no postMerge regenerator wedges its sync loop permanently, every cycle.
-    //
-    // Runs BEFORE the sync pass, so the flushed file's update rides the same autoCommit as
-    // everything else this cycle.
-    const auditRepo = cfg.unionPaths.includes(AUDIT_UNION_RELATIVE_PATH) ? resolveAuditRepo() : null;
-    if (auditRepo) {
-      try {
-        const unionAbsPath = join(auditRepo.path, AUDIT_UNION_RELATIVE_PATH);
-        const flushResult = await flushLocalToUnion(unionAbsPath);
-        log('debug', 'audit: flushed local entries into the union file', {
-          repo: auditRepo.name,
-          entries: flushResult.entries.length,
-        });
-        auditIntegrity = await crossCheckFlushedEntries(flushResult.entries, flushResult.localLog);
-      } catch (err) {
-        // Deliberately does NOT clear auditIntegrity: a flush that failed this cycle is a reason to
-        // keep showing the last verdict, not to silently retract a forgery alarm.
-        log('error', 'audit: flush/cross-check failed', { repo: auditRepo.name, error: String(err) });
-      }
-    }
-
-    // P3 single-pusher policy: one decision per tick, reused for every repo below (the debounce
-    // counts syncLoop ticks, not per-repo calls). Keyed on the anchor daemon's own gossip
-    // heartbeat (Class A fix), never transport.anchorReachable() -- see shouldPushThisTick's
-    // doc comment for why. Read once here so every repo this tick agrees, rather than each racing
-    // a fresh gossip snapshot.
-    const anchorDaemonOnlineNow = anchorDaemonOnlineFromGossip(gossip.getPeerViews(nowMs()));
-    if (cfg.role === 'roamer') anchorDownStreak = nextAnchorDownStreak(anchorDownStreak, anchorDaemonOnlineNow);
-    const push = shouldPushThisTick(cfg.role, anchorDaemonOnlineNow, anchorDownStreak);
-
-    for (const repo of cfg.repos) {
-      if (shuttingDown) break;
-      if (!adopted.has(repo.name) || repo.peerOnly) continue; // never sync on main; peer-only repos have independent loops
-
-      const sync = await syncer.syncOnce(repo);
-      // Yield check, roamer-only. The observer is asked on EVERY roamer tick, not only on a tick
-      // that would push, so its baseline is always "origin's main as of the previous tick". Sampling
-      // only on push ticks let the baseline go stale across the anchor's whole healthy period, and
-      // the next outage then opened with a false "moved by another pusher" for a push the anchor
-      // made minutes earlier -- a wasted takeover tick and a streak reset, seen live. The read is
-      // one local rev-parse of refs/remotes/origin/main as the fetch above just left it; no
-      // network, and the anchor never asks. The answer is acted on only when this tick would
-      // otherwise push: a main this machine did not push means somebody else is pushing, so stand
-      // down for this repo and drop the streak, which makes the roamer wait out another full
-      // TAKEOVER_STREAK before it considers taking over again. The streak lives here, not in the
-      // pure gate, which is why the reset is at the call site.
-      let originMovedByOther = false;
-      if (cfg.role === 'roamer') {
-        const moved = await derive.originMainMovedByOther(repo.path);
-        let seen = foreignPushSeen.get(repo.name) ?? false;
-        if (anchorDaemonOnlineNow !== false) seen = false;
-        else if (moved) seen = true;
-        if (seen && push) {
-          originMovedByOther = true;
-          seen = false;
-          log('info', 'derive: main on origin moved by another pusher, yielding takeover', {
-            repo: repo.name,
-          });
-          anchorDownStreak = 0;
-        }
-        foreignPushSeen.set(repo.name, seen);
-      }
-      // Per-repo veto on the tick's decision. One line per repo per tick when it fires, at info --
-      // a refused takeover is the difference between one pusher and two, so it must be visible in
-      // a normal log rather than only under debug. The yield above logs its own reason, so this
-      // line is only for the other veto: the repo whose origin fetch failed this cycle.
-      const repoPush = pushAllowedForRepo(
-        cfg.role,
-        push,
-        anchorDaemonOnlineNow,
-        sync.originFetchOk,
-        originMovedByOther,
-      );
-      if (push && !repoPush && !originMovedByOther) {
-        log('info', 'derive: takeover push refused, origin fetch failed this cycle', {
-          repo: repo.name,
-        });
-      }
-      try {
-        const derived = await derive.updateMain(repo.path, { push: repoPush && !repo.peerOnly });
-        // A fresh sha existed and this machine sat it out. At info, not debug: who pushed is an
-        // operational fact, and this is the line that says the roamer is deferring rather than
-        // racing the anchor -- at one line per repo per sync tick, cheap enough to keep in a
-        // normal log. Skipped for 'unchanged-inputs': that tick minted nothing, so there was
-        // never anything to suppress.
-        if (cfg.role === 'roamer' && !originMovedByOther && derived.skipped === 'push-suppressed-non-owner') {
-          log('info', 'derive: push suppressed this tick, anchor is the pusher', {
-            repo: repo.name,
-            sha: derived.sha,
-          });
-        }
-      } catch (err) {
-        log('error', 'derive.updateMain failed', { repo: repo.name, error: String(err) });
-      }
-      // Per-repo mark on top of the Syncer onStep per-step marks (see above);
-      // covers derive.updateMain and repos that need no git steps.
-      syncLoopOkMs = nowMs();
-    }
-    syncLoopOkMs = nowMs();
   });
-
-  // Peer-only repositories must not wait behind unrelated origin fetch/push retries.
-  // Each loop serializes its own repo and is excluded from the shared audited-repo loop above.
-  for (const repo of cfg.repos) startPeerSync(repo);
 
   // Owns the only clockSentinel.check() call in the process: check() consumes its own
   // "did we just jump" signal (it returns true exactly once per suspend/resume event), so
@@ -1804,12 +1292,11 @@ async function main(): Promise<void> {
     const jumped = await clockSentinel.check(now);
     if (jumped) {
       log('warn', 'suspend/resume jump detected -- running resume sequence', { machine: cfg.machine });
-      // The loop-freshness marks are wall-clock based, so hours of suspend read as
+      // The loop-freshness mark is wall-clock based, so hours of suspend read as
       // hours of staleness the instant we resume — the watchdog would withhold
       // pings and systemd would kill a perfectly healthy process before the first
-      // post-resume cycle can complete. Sleep time is not loop time; reset both.
+      // post-resume cycle can complete. Sleep time is not loop time; reset it.
       gossipLoopOkMs = now;
-      syncLoopOkMs = now;
       await clockSentinel.resumeSequence(now);
       return;
     }
@@ -1847,11 +1334,6 @@ async function main(): Promise<void> {
 
   const healthLoop = scheduleLoop('health', 30 * 1000, async () => {
     const now = nowMs();
-    const repos: Record<string, PresenceRepoStat> = {};
-    for (const [name, stat] of selfRepoStats) repos[name] = stat;
-    const pushMs: Record<string, number | null> = {};
-    for (const [name, ms] of githubPushOkMs) pushMs[name] = ms;
-
     // Admin-lane facts for health.ts's four p3 fault branches. Booleans and machine names only --
     // nothing credential-shaped can reach a desktop notification through this. A failure here
     // degrades to "no admin faults this tick" rather than taking the health loop down: the lane
@@ -1879,8 +1361,6 @@ async function main(): Promise<void> {
     await health.evaluate(
       now,
       {
-        repos,
-        githubPushOkMs: pushMs,
         clockVetted: clockSentinel.isClockVetted(),
         transportWedged: transport.wedged(now),
         anchorReachable: transport.anchorReachable(),
@@ -1900,7 +1380,7 @@ async function main(): Promise<void> {
   const watchdogIntervalMs = Math.max(1000, (cfg.intervals.watchdogSec / 3) * 1000);
   const watchdogLoop = scheduleLoop('watchdog', watchdogIntervalMs, async () => {
     const now = nowMs();
-    const syncFreshWindowMs = Math.max(cfg.intervals.watchdogSec, cfg.intervals.syncSec * 2.5) * 1000;
+    const freshWindowMs = cfg.intervals.watchdogSec * 1000;
 
     // Suspend/resume detection local to this loop (separate from clockSentinel's -- see the
     // baseline declarations above): a drift since the PREVIOUS tick beyond SUSPEND_JUMP_MS means
@@ -1913,7 +1393,7 @@ async function main(): Promise<void> {
     // nextWatchdogGrace (Class B fix) is a no-op unless this tick both crosses SUSPEND_JUMP_MS AND
     // the previous grant has already expired -- a fresh jump landing mid an already-open window is
     // refused, not extended, so back-to-back suspend cycles can't add up to continuous grace.
-    const nextGrace = nextWatchdogGrace(watchdogGraceUntilMs, drift, now, syncFreshWindowMs);
+    const nextGrace = nextWatchdogGrace(watchdogGraceUntilMs, drift, now, freshWindowMs);
     if (nextGrace !== watchdogGraceUntilMs) {
       watchdogGraceUntilMs = nextGrace;
       log('info', 'watchdog: clock jump detected mid-tick, granting post-resume grace', {
@@ -1922,25 +1402,18 @@ async function main(): Promise<void> {
       });
     }
 
-    const gossipFresh = isLoopFresh(now, gossipLoopOkMs, cfg.intervals.watchdogSec * 1000);
-    const syncFresh = isLoopFresh(now, syncLoopOkMs, syncFreshWindowMs);
-    const fresh = gossipFresh && syncFresh;
+    const gossipFresh = isLoopFresh(now, gossipLoopOkMs, freshWindowMs);
 
-    if (watchdogShouldPing(gossipFresh, syncFresh, now, watchdogGraceUntilMs)) {
+    if (watchdogShouldPing(gossipFresh, now, watchdogGraceUntilMs)) {
       sdNotify('WATCHDOG=1');
-      if (!fresh) {
-        log('info', 'watchdog: pinging despite stale marks (post-resume grace)', {
-          gossipFresh,
-          syncFresh,
+      if (!gossipFresh) {
+        log('info', 'watchdog: pinging despite a stale mark (post-resume grace)', {
           graceUntilMs: watchdogGraceUntilMs,
         });
       }
     } else {
-      log('warn', 'watchdog ping withheld -- a loop is stale or wedged', {
-        gossipFresh,
-        syncFresh,
+      log('warn', 'watchdog ping withheld -- the gossip loop is stale or wedged', {
         gossipAgeMs: now - gossipLoopOkMs,
-        syncAgeMs: now - syncLoopOkMs,
       });
     }
   });
@@ -1950,44 +1423,36 @@ async function main(): Promise<void> {
     machine: cfg.machine,
     role: cfg.role,
     port: cfg.nodePort,
-    adoptedRepos: [...adopted],
   });
 
-  // Graceful shutdown. It used to stop the loops and exit on the spot, over whatever git child was
-  // running. Under systemd's KillMode=mixed that child then got SIGKILL, and SIGKILL is the one
-  // signal git cannot clean up after: a repo stayed wedged for twelve days on the index.lock one
-  // such exit left behind. Now nothing new is scheduled, the work in flight is given time to end
-  // on its own, and only then are children stopped -- SIGTERM first, which git answers by deleting
-  // its own locks -- with SIGKILL as the last resort and its orphaned locks cleared by the Syncer's
-  // afterKill hook. See drainChildren for the order and why it is safe.
+  // Graceful shutdown. Nothing new is scheduled, the work in flight is given time to end on its own,
+  // and only then are children stopped -- SIGTERM first, SIGKILL as the last resort. See
+  // drainChildren for the order and why it is safe.
   //
   // Budget: SHUTDOWN_SETTLE_MS + SHUTDOWN_TERM_GRACE_MS + SHUTDOWN_KILL_WAIT_MS is 40 s, well inside
   // systemd's default TimeoutStopSec of 90 s, so the service manager's own SIGKILL is not what
-  // ends a git child unless one outlives SIGKILL itself. The watchdog loop stops first and pings no more. A stop systemd started has
-  // already left the watchdog behind; for a SIGTERM from anywhere else, the last ping is at most
-  // watchdogSec/3 old, and at the default watchdogSec of 120 that plus 40 s is still under it.
-  // Every wait is bounded by a timer, not by the work, so a sync await wedged on something with no
-  // deadline costs the budget and never hangs the exit.
+  // ends a child unless one outlives SIGKILL itself. The watchdog loop stops first and pings no
+  // more. A stop systemd started has already left the watchdog behind; for a SIGTERM from anywhere
+  // else, the last ping is at most watchdogSec/3 old, and at the default watchdogSec of 120 that
+  // plus 40 s is still under it. Every wait is bounded by a timer, not by the work, so an await
+  // wedged on something with no deadline costs the budget and never hangs the exit.
   const shutdown = async (signal: string): Promise<void> => {
     if (shuttingDown) return;
     shuttingDown = true;
     log('info', 'shutting down', { signal });
     gossipLoop.stop();
-    syncLoop.stop();
-    for (const loop of peerSyncLoops.values()) loop.stop();
+    auditLoop.stop();
     transportLoop.stop();
     healthLoop.stop();
     watchdogLoop.stop();
-    syncer.stop();
     sshAdmin.stop();
     mcpHandle?.stop();
     meshServer.stop();
     statusServer?.stop();
     const drained = await drainChildren({
       settled: Promise.all([
-        syncLoop.idle(),
-        ...[...peerSyncLoops.values()].map((loop) => loop.idle()),
         gossipLoop.idle(),
+        auditLoop.idle(),
         transportLoop.idle(),
         healthLoop.idle(),
       ]),

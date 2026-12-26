@@ -55,7 +55,7 @@ import { ENROLL_ID_RE, ENROLL_TOKEN_RE, deriveEnrollKey, type EnrollmentPort } f
 
 const PAIR_CODE_TTL_MS = 300_000; // 300 s -- covers walking between rooms, nothing more.
 const PAIR_CODE_MAX_ATTEMPTS = 5; // burned on the 5th bad MAC, and on the 1st good one.
-// Same window keys.ts's verifyAuthHeader applies to x-fleet-auth. Both payloads carry tsMs and both
+// Both payloads carry tsMs and both
 // are checked, so a captured exchange cannot be replayed at leisure even before the code is burned.
 const PAIR_FRESHNESS_WINDOW_MS = 120_000;
 const PAIR_MAX_BODY_BYTES = 65536;
@@ -188,8 +188,8 @@ const SCRYPT_P = 1;
 const SCRYPT_KEY_BYTES = 32;
 const SCRYPT_MAXMEM = 64 * 1024 * 1024;
 
-// The ASYNC scrypt, never scryptSync. This daemon is one event loop serving the GUI, the mesh sync
-// lane and /pair/hello from the same thread, so a 50 ms synchronous burn is 50 ms in which every
+// The ASYNC scrypt, never scryptSync. This daemon is one event loop serving the GUI, gossip
+// and /pair/hello from the same thread, so a 50 ms synchronous burn is 50 ms in which every
 // other route is late -- and "late by exactly one KDF" is itself a signal: an on-mesh party polling
 // any cheap route learns the moment a code was minted, which is the moment worth attacking. The
 // callback form runs the derivation on libuv's threadpool, so the loop keeps answering. Wrapped by
@@ -470,7 +470,7 @@ export interface PairingDeps {
   auditAppend: (kind: string, detail: Record<string, unknown>) => Promise<AuditEntry>;
   localBundle: () => Promise<PairBundle>;
   // Installs the peer: config.peers entry, authorized_keys line (option prefix built locally),
-  // pinned host keys, git remotes. Supplied by node.ts (L6); pairing.ts never touches those files.
+  // pinned host keys. Supplied by node.ts (L6); pairing.ts never touches those files.
   applyPeer: (peer: PairBundle) => Promise<void>;
   now?: () => number;
   rand?: (n: number) => Uint8Array;

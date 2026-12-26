@@ -7,18 +7,12 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  anchorDaemonOnlineFromGossip,
   buildAdminLaneView,
   chooseBindHost,
   classifyBindError,
   handleOperatorLoopbackRoute,
   meshBindFallbackWarning,
-  nextAnchorDownStreak,
   nextWatchdogGrace,
-  pushAllowedForRepo,
-  shouldPushThisTick,
-  schedulePeerSync,
-  TAKEOVER_STREAK,
   watchdogShouldPing,
 } from '../src/node';
 import { makeConsoleTokenCheck } from '../src/uiserve';
@@ -27,232 +21,6 @@ import { SUSPEND_JUMP_MS } from '../src/transport';
 import { defaultConfig } from '../src/config';
 import type { AuditEntry } from '../src/types';
 import { networkInterfaces } from 'node:os';
-
-test('peer-only repositories sync independently, never overlap themselves, and never derive a push', async () => {
-  let unblock!: () => void;
-  const blocked = new Promise<void>((resolve) => { unblock = resolve; });
-  let slowCalls = 0, fastCalls = 0, fastDerives = 0;
-  const slow = schedulePeerSync({ name: 'slow', path: '/fixture/slow', peerOnly: true }, 10, {
-    isAdopted: () => true, sync: async () => { slowCalls++; await blocked; }, derive: async () => {},
-  });
-  const fast = schedulePeerSync({ name: 'fast', path: '/fixture/fast', peerOnly: true }, 10, {
-    isAdopted: () => true, sync: async () => { fastCalls++; },
-    derive: async (_path, opts) => { expect(opts.push).toBe(false); fastDerives++; },
-  });
-  try {
-    const deadline = Date.now() + 1000;
-    while (fastCalls < 3 && Date.now() < deadline) await Bun.sleep(10);
-    expect(fastCalls).toBeGreaterThanOrEqual(3);
-    expect(fastDerives).toBe(fastCalls);
-    expect(slowCalls).toBe(1);
-  } finally { slow.stop(); fast.stop(); unblock(); }
-});
-
-test('a peer-only loop never operates on an unadopted repository', async () => {
-  let calls = 0;
-  const loop = schedulePeerSync({ name: 'r', path: '/fixture/r', peerOnly: true }, 5, {
-    isAdopted: () => false, sync: async () => { calls++; }, derive: async () => { calls++; },
-  });
-  try { await Bun.sleep(30); expect(calls).toBe(0); } finally { loop.stop(); }
-});
-
-describe('shouldPushThisTick (P3 single-pusher policy, Class A: gossip-keyed takeover)', () => {
-  test('anchor always pushes, regardless of anchorDaemonOnline or streak', () => {
-    for (const online of [true, false, null] as const) {
-      for (const streak of [0, 1, TAKEOVER_STREAK]) {
-        expect(shouldPushThisTick('anchor', online, streak)).toBe(true);
-      }
-    }
-  });
-
-  test('roamer with no configured peers (anchorDaemonOnline=null) always pushes -- restores pre-P3 solo behavior', () => {
-    for (const streak of [0, 1, TAKEOVER_STREAK]) {
-      expect(shouldPushThisTick('roamer', null, streak)).toBe(true);
-    }
-  });
-
-  test('roamer with the anchor daemon online never pushes, regardless of streak', () => {
-    for (const streak of [0, 1, TAKEOVER_STREAK]) {
-      expect(shouldPushThisTick('roamer', true, streak)).toBe(false);
-    }
-  });
-
-  test('roamer with the anchor daemon offline pushes only once streak reaches TAKEOVER_STREAK', () => {
-    expect(shouldPushThisTick('roamer', false, 0)).toBe(false);
-    expect(shouldPushThisTick('roamer', false, 1)).toBe(false);
-    expect(shouldPushThisTick('roamer', false, TAKEOVER_STREAK - 1)).toBe(false);
-    expect(shouldPushThisTick('roamer', false, TAKEOVER_STREAK)).toBe(true);
-    expect(shouldPushThisTick('roamer', false, TAKEOVER_STREAK + 1)).toBe(true);
-  });
-
-  // Full role x online x streak table, so every combination the brief calls out is pinned in one
-  // place, not just the hand-picked cases above.
-  const cases: Array<{ role: 'anchor' | 'roamer'; online: boolean | null; streak: number; want: boolean }> = [];
-  for (const role of ['anchor', 'roamer'] as const) {
-    for (const online of [true, false, null] as const) {
-      for (const streak of [0, 1, TAKEOVER_STREAK]) {
-        let want: boolean;
-        if (role === 'anchor') want = true;
-        else if (online === null) want = true;
-        else want = online === false && streak >= TAKEOVER_STREAK;
-        cases.push({ role, online, streak, want });
-      }
-    }
-  }
-  for (const { role, online, streak, want } of cases) {
-    test(`role=${role} anchorDaemonOnline=${online} streak=${streak} -> ${want}`, () => {
-      expect(shouldPushThisTick(role, online, streak)).toBe(want);
-    });
-  }
-});
-
-describe('pushAllowedForRepo (P3 hardening: a takeover yields to a live pusher, and needs a fresh origin fetch)', () => {
-  test('the anchor is never vetoed, whatever this cycle saw on origin', () => {
-    for (const online of [true, false, null] as const) {
-      for (const originFetchOk of [true, false, null] as const) {
-        for (const moved of [true, false]) {
-          expect(pushAllowedForRepo('anchor', true, online, originFetchOk, moved)).toBe(true);
-        }
-      }
-    }
-  });
-
-  test('a roamer taking over pushes only for a repo whose origin fetch succeeded this cycle', () => {
-    expect(pushAllowedForRepo('roamer', true, false, true, false)).toBe(true);
-    expect(pushAllowedForRepo('roamer', true, false, false, false)).toBe(false);
-    // No origin remote configured: nothing to fetch, nothing to push to, no reason to veto.
-    expect(pushAllowedForRepo('roamer', true, false, null, false)).toBe(true);
-  });
-
-  test('a roamer taking over stands down for a repo whose main moved under another pusher', () => {
-    // The veto that actually bounds two pushers: evidence beats the gossip-derived guess.
-    expect(pushAllowedForRepo('roamer', true, false, true, true)).toBe(false);
-    expect(pushAllowedForRepo('roamer', true, false, null, true)).toBe(false);
-  });
-
-  test('a solo roamer (no configured peers, anchorDaemonOnline=null) is never vetoed -- it took nothing over', () => {
-    for (const originFetchOk of [true, false, null] as const) {
-      for (const moved of [true, false]) {
-        expect(pushAllowedForRepo('roamer', true, null, originFetchOk, moved)).toBe(true);
-      }
-    }
-  });
-
-  test('a roamer pushing while the anchor reads ONLINE is not a takeover, so neither veto applies', () => {
-    for (const originFetchOk of [true, false, null] as const) {
-      for (const moved of [true, false]) {
-        expect(pushAllowedForRepo('roamer', true, true, originFetchOk, moved)).toBe(true);
-      }
-    }
-  });
-
-  test('a push decision of false stays false, so no veto can ever turn a push ON', () => {
-    for (const role of ['anchor', 'roamer'] as const) {
-      for (const online of [true, false, null] as const) {
-        for (const originFetchOk of [true, false, null] as const) {
-          for (const moved of [true, false]) {
-            expect(pushAllowedForRepo(role, false, online, originFetchOk, moved)).toBe(false);
-          }
-        }
-      }
-    }
-  });
-
-  // The real composition: what the sync loop ends up doing for one repo, gate then veto.
-  const composed: Array<{
-    role: 'anchor' | 'roamer';
-    online: boolean | null;
-    streak: number;
-    originFetchOk: boolean | null;
-    moved: boolean;
-    want: boolean;
-  }> = [];
-  for (const role of ['anchor', 'roamer'] as const) {
-    for (const online of [true, false, null] as const) {
-      for (const streak of [0, TAKEOVER_STREAK]) {
-        for (const originFetchOk of [true, false, null] as const) {
-          for (const moved of [true, false]) {
-            const gate = shouldPushThisTick(role, online, streak);
-            // Only a roamer that pushes BECAUSE the anchor read offline is a takeover; that is the
-            // one cell either veto can touch.
-            const takeover = gate && role === 'roamer' && online === false;
-            const vetoed = takeover && (originFetchOk === false || moved);
-            composed.push({ role, online, streak, originFetchOk, moved, want: gate && !vetoed });
-          }
-        }
-      }
-    }
-  }
-  for (const c of composed) {
-    const name = `role=${c.role} online=${c.online} streak=${c.streak} originFetchOk=${c.originFetchOk} moved=${c.moved} -> ${c.want}`;
-    test(name, () => {
-      const gate = shouldPushThisTick(c.role, c.online, c.streak);
-      expect(pushAllowedForRepo(c.role, gate, c.online, c.originFetchOk, c.moved)).toBe(c.want);
-    });
-  }
-});
-
-describe('anchorDaemonOnlineFromGossip (Class A: anchor liveness from gossip, not the mesh peer table)', () => {
-  test('no configured peers -> null (nothing to distrust)', () => {
-    expect(anchorDaemonOnlineFromGossip([])).toBeNull();
-  });
-
-  test('at least one configured peer online -> true', () => {
-    expect(anchorDaemonOnlineFromGossip([{ online: false }, { online: true }])).toBe(true);
-  });
-
-  test('every configured peer offline -> false (no role marker on PeerConfig, so "all offline" is the anchor-down signal)', () => {
-    expect(anchorDaemonOnlineFromGossip([{ online: false }])).toBe(false);
-    expect(anchorDaemonOnlineFromGossip([{ online: false }, { online: false }])).toBe(false);
-  });
-});
-
-describe('nextAnchorDownStreak (P3 roamer takeover debounce)', () => {
-  test('increments on consecutive false reads', () => {
-    let streak = 0;
-    streak = nextAnchorDownStreak(streak, false);
-    expect(streak).toBe(1);
-    streak = nextAnchorDownStreak(streak, false);
-    expect(streak).toBe(2);
-    streak = nextAnchorDownStreak(streak, false);
-    expect(streak).toBe(3);
-  });
-
-  test('resets to 0 the instant a tick sees true', () => {
-    let streak = nextAnchorDownStreak(0, false);
-    streak = nextAnchorDownStreak(streak, false);
-    expect(streak).toBe(2);
-    streak = nextAnchorDownStreak(streak, true);
-    expect(streak).toBe(0);
-  });
-
-  test('resets to 0 on null too, not just recovery (true)', () => {
-    let streak = nextAnchorDownStreak(0, false);
-    streak = nextAnchorDownStreak(streak, false);
-    expect(streak).toBe(2);
-    streak = nextAnchorDownStreak(streak, null);
-    expect(streak).toBe(0);
-  });
-
-  test('one lost poll is not enough to cross the takeover threshold, two is', () => {
-    let streak = 0;
-    streak = nextAnchorDownStreak(streak, false);
-    expect(streak >= 2).toBe(false);
-    streak = nextAnchorDownStreak(streak, false);
-    expect(streak >= 2).toBe(true);
-  });
-
-  test('a sighting mid-streak restarts the count, not resumes it', () => {
-    let streak = nextAnchorDownStreak(0, false);
-    streak = nextAnchorDownStreak(streak, false);
-    streak = nextAnchorDownStreak(streak, false);
-    expect(streak).toBe(3);
-    streak = nextAnchorDownStreak(streak, true);
-    expect(streak).toBe(0);
-    streak = nextAnchorDownStreak(streak, false);
-    expect(streak >= 2).toBe(false); // restarted, does not carry over the prior 3
-  });
-});
 
 describe('clockDriftMs (P4 watchdog suspend-awareness)', () => {
   test('ordinary elapsed time: mono and wall agree, drift ~0', () => {
@@ -296,30 +64,23 @@ describe('clockDriftMs (P4 watchdog suspend-awareness)', () => {
 });
 
 describe('watchdogShouldPing (P4 watchdog suspend-awareness)', () => {
-  test('fresh marks always ping, grace or not', () => {
-    expect(watchdogShouldPing(true, true, 1000, 0)).toBe(true);
-    expect(watchdogShouldPing(true, true, 1000, 2000)).toBe(true);
+  test('a fresh mark always pings, grace or not', () => {
+    expect(watchdogShouldPing(true, 1000, 0)).toBe(true);
+    expect(watchdogShouldPing(true, 1000, 2000)).toBe(true);
   });
 
-  test('stale marks ping while inside the grace window', () => {
-    expect(watchdogShouldPing(false, true, 1000, 2000)).toBe(true); // gossip stale, in grace
-    expect(watchdogShouldPing(true, false, 1000, 2000)).toBe(true); // sync stale, in grace
-    expect(watchdogShouldPing(false, false, 1000, 2000)).toBe(true); // both stale, in grace
+  test('a stale mark pings while inside the grace window', () => {
+    expect(watchdogShouldPing(false, 1000, 2000)).toBe(true);
   });
 
-  test('stale marks withhold once nowMs reaches or passes graceUntilMs', () => {
-    expect(watchdogShouldPing(false, true, 2000, 2000)).toBe(false); // exactly at expiry
-    expect(watchdogShouldPing(false, true, 2001, 2000)).toBe(false); // past expiry
+  test('a stale mark withholds once nowMs reaches or passes graceUntilMs', () => {
+    expect(watchdogShouldPing(false, 2000, 2000)).toBe(false); // exactly at expiry
+    expect(watchdogShouldPing(false, 2001, 2000)).toBe(false); // past expiry
   });
 
   test('graceUntilMs of 0 (never granted, the pre-jump default) never satisfies the grace check', () => {
-    expect(watchdogShouldPing(false, false, 0, 0)).toBe(false);
-    expect(watchdogShouldPing(false, false, 1_700_000_000_000, 0)).toBe(false);
-  });
-
-  test('mixed freshness (only one loop stale) withholds outside grace, exactly like today', () => {
-    expect(watchdogShouldPing(false, true, 1000, 0)).toBe(false);
-    expect(watchdogShouldPing(true, false, 1000, 0)).toBe(false);
+    expect(watchdogShouldPing(false, 0, 0)).toBe(false);
+    expect(watchdogShouldPing(false, 1_700_000_000_000, 0)).toBe(false);
   });
 });
 

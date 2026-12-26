@@ -4,13 +4,11 @@ import { chmod, mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  buildAuthHeader,
   enforcePrivateMode,
   loadOrCreateMachineKey,
   publicKeyFingerprint,
   signCanonical,
   signGossip,
-  verifyAuthHeader,
   verifyCanonical,
   verifyGossip,
 } from '../src/keys';
@@ -42,8 +40,8 @@ async function freshKey(machine: string, dir?: string): Promise<MachineKey> {
 
 function samplePayload(): PresencePayload {
   return {
-    repos: { fleet: { lastSyncOkMs: 1000, lastCommit: 'abc123', syncError: null } },
-    githubPushOkMs: { fleet: 900 },
+    repos: {},
+    githubPushOkMs: {},
     clockMs: 1000,
     flags: [],
   };
@@ -285,63 +283,6 @@ describe('signGossip / verifyGossip', () => {
     const tampered: GossipEnvelope = { ...envelope, seq: 8 };
     const ok = await verifyGossip(tampered, key.publicKeyJwk);
     expect(ok).toBe(false);
-  });
-});
-
-describe('buildAuthHeader / verifyAuthHeader', () => {
-  function peerFor(key: MachineKey): PeerConfig {
-    return { name: key.machine, meshIp: '203.0.113.1', nodePort: 7710, publicKeyJwk: key.publicKeyJwk };
-  }
-
-  test('round-trips a valid header', async () => {
-    const key = await freshKey('alpha');
-    const peer = peerFor(key);
-    const header = await buildAuthHeader('GET', '/status', key.machine, key);
-    const result = await verifyAuthHeader(header, 'GET', '/status', [peer], Date.now());
-    expect(result.ok).toBe(true);
-    expect(result.machine).toBe('alpha');
-  });
-
-  test('rejects when the method or path differs from what was signed', async () => {
-    const key = await freshKey('alpha');
-    const peer = peerFor(key);
-    const header = await buildAuthHeader('GET', '/status', key.machine, key);
-    const result = await verifyAuthHeader(header, 'POST', '/status', [peer], Date.now());
-    expect(result.ok).toBe(false);
-    expect(result.reason).toBe('bad signature');
-  });
-
-  test('rejects a header outside the 120s window', async () => {
-    const key = await freshKey('alpha');
-    const peer = peerFor(key);
-    const header = await buildAuthHeader('GET', '/status', key.machine, key);
-    const future = Date.now() + 200000;
-    const result = await verifyAuthHeader(header, 'GET', '/status', [peer], future);
-    expect(result.ok).toBe(false);
-    expect(result.reason).toBe('timestamp outside window');
-  });
-
-  test('rejects an unknown machine', async () => {
-    const key = await freshKey('alpha');
-    const header = await buildAuthHeader('GET', '/status', key.machine, key);
-    const result = await verifyAuthHeader(header, 'GET', '/status', [], Date.now());
-    expect(result.ok).toBe(false);
-    expect(result.reason).toBe('unknown machine');
-  });
-
-  test('rejects a peer with no public key configured', async () => {
-    const key = await freshKey('alpha');
-    const header = await buildAuthHeader('GET', '/status', key.machine, key);
-    const peer: PeerConfig = { name: key.machine, meshIp: '203.0.113.1', nodePort: 7710, publicKeyJwk: null };
-    const result = await verifyAuthHeader(header, 'GET', '/status', [peer], Date.now());
-    expect(result.ok).toBe(false);
-    expect(result.reason).toBe('peer has no public key configured');
-  });
-
-  test('rejects a malformed header value', async () => {
-    const result = await verifyAuthHeader('not-a-valid-header', 'GET', '/status', [], Date.now());
-    expect(result.ok).toBe(false);
-    expect(result.reason).toBe('malformed header');
   });
 });
 

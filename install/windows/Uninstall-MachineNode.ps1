@@ -11,10 +11,10 @@
   its xml, the Bun it fetched, the tray binary and the registry value that started it. It does not
   remove the directory those sit in, because Inno's own uninstaller is running from a subdirectory
   of it. It leaves the data, on purpose, because an uninstall that deletes a fleet identity and a
-  synced tree is not an uninstall, it is a loss:
+  shared folder is not an uninstall, it is a loss:
 
     C:\ProgramData\sukarfleet\node   identity, config, state, audit log, console token
-    the shared root                  every repo the node was syncing
+    the shared root                  whatever the accounts on this machine keep in it
     easytier-fleet                   the mesh transport, which other machines may route through
     C:\ProgramData\Git\config        the safe.directory line every account reads
     profile directories              the traverse entries that open the path to a repo adopted
@@ -175,7 +175,7 @@ Write-Host '      This machine''s fleet identity, its config, its state, its aud
 Write-Host '      console token. Re-installing adopts all of it and the fleet never notices.'
 Write-Host ''
 Write-Host "    $SharedRoot"
-Write-Host '      Every repository the node was syncing. Nothing in it was touched.'
+Write-Host '      Whatever the accounts on this machine keep in it. Nothing in it was touched.'
 Write-Host ''
 Write-Host "    the '$MeshService' service ($meshState)"
 Write-Host '      The mesh transport. Other machines may be routing through this one.'

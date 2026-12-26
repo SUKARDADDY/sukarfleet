@@ -10,7 +10,7 @@ Support levels here are claims about **testing**, not promises about behaviour.
 
 | Seam | Linux | macOS | Windows |
 |---|---|---|---|
-| Sync, gossip, web console, MCP | supported | experimental | experimental |
+| Gossip, web console, MCP | supported | experimental | experimental |
 | Pairing | supported | experimental | **blocked** (no SSH host keys) |
 | Native tray console | supported | no build | experimental |
 | Service manager | `systemctl --user` — supported | `launchctl kickstart` — experimental | `Restart-Service` — experimental |
@@ -79,33 +79,29 @@ leaves the mesh setup unchanged. Load the returned plist with `launchctl bootstr
 The bootstrap explicitly enables agent-origin setup operations. Inbound admin
 access stays disabled.
 
-Use `fleet.pair_code` on the existing node, `fleet.pair_redeem` on the new one,
-and `fleet.repo_add` on each checkout. Each tool needs a reason. Registration
-preserves dirty files, adopts `sync/<machine>`, and defaults to peer-only sync.
-A peer-only repository never pushes its sync branch or derived main to origin.
-Each peer-only repo has an independent serialized sync cycle, so retries in
-unrelated repositories cannot hold it in a shared queue.
+Use `fleet.pair_code` on the existing node and `fleet.pair_redeem` on the new one. Each needs a
+reason.
 Existing SSH access registration can stay alongside a full peer when both names
 resolve to the same mesh address.
 
 The clock probe runs `/usr/bin/sntp -t 3 time.apple.com` without clock-setting
 flags. It accepts a measurement only when the absolute offset plus reported
-uncertainty is at most one second. An unavailable server holds auto-commit until
-a later successful check. The parser and failure paths have automated tests;
+uncertainty is at most one second. With no server to ask, the clock is reported as
+unvetted until a later check succeeds. The parser and failure paths have automated tests;
 the command also passed on a real arm64 Mac.
 
 Two specific unknowns:
 
 - **Notifications may silently not appear.** macOS drops notifications from unsigned background
   processes in some configurations; the `osascript` call succeeds and nothing is shown. This cannot
-  be detected, and is one reason notification failure is treated as cosmetic and never blocks a sync.
+  be detected, and is one reason notification failure is treated as cosmetic.
 - **Keychain access from a launchd agent** depends on the login keychain being unlocked in the
   daemon's session. If it is not, the credential self-test fails — which is the correct outcome, and
   the admin lane refuses rather than storing something it cannot claim is private.
 
 ### Windows — experimental, with one honest gap
 
-Sync, gossip, pairing, the console and the MCP surface are implemented and should work.
+Gossip, pairing, the console and the MCP surface are implemented and should work.
 
 **The admin lane cannot elevate on Windows.** There is no `sudo`. The lane's entire design is
 "pipe one password line to a privilege-elevation tool that reads stdin", and Windows has no such
@@ -114,8 +110,7 @@ different mechanism (UAC, a service running as SYSTEM, or a scheduled task) with
 model, and pretending otherwise would produce exactly the confidently wrong answer this project
 refuses to give.
 
-So: the seam says **unsupported** out loud, and sync is unaffected. Run the sync half on Windows and
-drive admin from a Linux machine.
+So: the seam says **unsupported** out loud. Drive admin from a Linux machine.
 
 Native Windows account commands use the separate MCP SSH access lane: register an existing
 key and host-key pin with `platform: "windows"`, then use `fleet.run`. It uses PowerShell and
@@ -132,8 +127,7 @@ which one you want, and they install different things.
 - **Machine-wide.** The daemon runs as a Windows service named `sukarfleet-node`, start type
   `Automatic`, up at boot whether or not anybody signs in. It runs as the virtual account
   `NT SERVICE\sukarfleet-node`, not as SYSTEM. The program sits in `C:\Program Files\sukarfleet`,
-  the config, identity and state in `C:\ProgramData\sukarfleet\node`, and the synced repositories in
-  one shared tree at `C:\AI_Agent`, so two accounts on the PC work in the same checkout. One fleet
+  the config, identity and state in `C:\ProgramData\sukarfleet\node`. One fleet
   identity per PC rather than one per account. It costs one UAC prompt, and it can adopt an existing
   per-user install rather than pairing again.
 
@@ -222,7 +216,7 @@ the Windows guest and another machine.
 
 ### Anything else — unsupported
 
-Every seam refuses by name. Sync may well work, since it is plain git over HTTP.
+Every seam refuses by name.
 
 ## If you are porting to a new platform
 

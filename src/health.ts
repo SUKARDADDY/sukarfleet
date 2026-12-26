@@ -1,22 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Sync-health state machine: latched OS alarms + daily all-green digest.
+// Fleet-health state machine: latched OS alarms + daily all-green digest.
 // Pure logic + injectable clock/notifier; no timers of its own — node.ts drives evaluate() on its loop.
 
 import { join } from 'node:path';
 import type { FleetConfig, PeerView } from './types';
 import { stateDir } from './config';
-import { atomicWrite, readJsonFile, log, SYNC_DEFERRED_PREFIX } from './util';
+import { atomicWrite, readJsonFile, log } from './util';
 import { osNotify } from './notify';
 import type { Urgency } from './notify';
 
-const GITHUB_PUSH_STALE_MS = 6 * 60 * 60 * 1000; // fixed 6h threshold, per brief (not config-driven)
-
 export type FaultClass =
-  | 'self-sync-error'
-  | 'self-sync-stale'
-  | 'github-push-stale'
   | 'peer-offline'
-  | 'peer-online-sync-stale'
   | 'transport-wedged'
   | 'anchor-unreachable'
   | 'peer-route-missing'
@@ -29,8 +23,6 @@ export type FaultClass =
   | 'audit-log-damaged';
 
 export interface HealthSelf {
-  repos: Record<string, { lastSyncOkMs: number | null; lastCommit: string | null; syncError: string | null }>;
-  githubPushOkMs: Record<string, number | null>;
   clockVetted: boolean;
   transportWedged: boolean;
   anchorReachable: boolean | null;
@@ -53,26 +45,23 @@ export interface HealthSelf {
     unreachablePeers: string[]; // paired peers the lane could not reach this cycle
     configured: boolean; // ssh key + known_hosts present
   };
-  // Result of the last audit-log cross-check. Absent means the check did not run this tick (the
-  // union file is not opted into unionPaths, or the flush failed) -- which raises nothing, the
+  // Result of the last check of this machine's own audit log. Absent means no check has finished
+  // yet, or the last one could not read the log -- which raises nothing, the
   // same way an absent `admin` raises no admin faults. Counts only: a fault message reaches a
   // desktop notification, and an audit detail can carry an argv.
   auditIntegrity?: {
-    invalidSignatures: number; // entries whose signature did not verify against the enrolled key
-    unverifiableSigners: number; // entries claiming a machine with no enrolled key
+    invalidSignatures: number; // entries whose signature did not verify against this machine's key
     unacceptedForks: number; // same-seq conflicts not in this machine's fork baseline
-    seqGaps: number; // missing entries in some machine's sequence
-    chainBreaks: number; // entries after a machine's genesis whose `prev` does not name their predecessor
-    // Unreadable bytes in THIS machine's local audit log, as counted on the way past by
-    // flushLocalToUnion. Optional and additive: a caller that does not report it raises no fault,
-    // the same way an absent `admin` block raises no admin faults.
+    seqGaps: number; // missing entries in the sequence
+    chainBreaks: number; // entries after the genesis whose `prev` does not name their predecessor
+    // Unreadable bytes in the log file. Optional and additive: a caller that does not report it
+    // raises no fault, the same way an absent `admin` block raises no admin faults.
     localLog?: LocalLogDamage;
   };
 }
 
 // Unreadable bytes in one machine's own audit log. Structurally identical to audit.ts's LogDamage
-// and deliberately declared here too: health.ts reports on the audit lane without importing it, the
-// same way it reports on the sync lane without importing syncer.ts.
+// and deliberately declared here too: health.ts reports on the audit lane without importing it.
 export interface LocalLogDamage {
   malformedLines: number;
   malformedBytes: number;
@@ -126,7 +115,7 @@ function emptyState(): PersistedState {
 }
 
 // "47m" under an hour; "1h5m" (no minutes suffix when exact); "2d3h" beyond a day. "unknown" for an
-// unbounded gap (e.g. a repo/peer that has never reported a successful sync).
+// unbounded gap (e.g. a peer that has never been heard from).
 export function formatDuration(ms: number): string {
   if (!Number.isFinite(ms)) return 'unknown';
   const totalMin = Math.max(0, Math.floor(ms / 60000));
@@ -150,7 +139,7 @@ interface PendingNotification {
   body: string;
 }
 
-// Strips the shared "sukarfleet: " brand prefix so a batched body line reads "sync error: <msg>"
+// Strips the shared "sukarfleet: " brand prefix so a batched body line reads "peer offline: <msg>"
 // instead of repeating the brand on every item -- the coalesced toast's own title already carries
 // it once ("sukarfleet: N fault updates"). Only used building the multi-item body below; the
 // single-fault path keeps its title/body exactly as before, untouched.
@@ -174,33 +163,10 @@ function localDateString(ms: number): string {
   return `${y}-${m}-${day}`;
 }
 
-// Worst-case staleness across a peer's self-reported repo stats, from its last verified gossip
-// envelope. Null when we have no envelope to derive a number from.
-function peerStaleMs(peer: PeerView, now: number): number {
-  const env = peer.lastEnvelope;
-  if (!env) return Number.POSITIVE_INFINITY;
-  const stats = Object.values(env.payload.repos);
-  if (stats.length === 0) return Number.POSITIVE_INFINITY;
-  let worst = 0;
-  for (const stat of stats) {
-    const gap = stat.lastSyncOkMs === null ? Number.POSITIVE_INFINITY : now - stat.lastSyncOkMs;
-    if (gap > worst) worst = gap;
-  }
-  return worst;
-}
-
 function titleFor(faultClass: FaultClass): string {
   switch (faultClass) {
-    case 'self-sync-error':
-      return 'sukarfleet: sync error';
-    case 'self-sync-stale':
-      return 'sukarfleet: sync stale';
-    case 'github-push-stale':
-      return 'sukarfleet: GitHub push stale';
     case 'peer-offline':
       return 'sukarfleet: peer offline';
-    case 'peer-online-sync-stale':
-      return 'sukarfleet: peer sync stale';
     case 'transport-wedged':
       return 'sukarfleet: transport wedged';
     case 'anchor-unreachable':
@@ -226,43 +192,6 @@ function titleFor(faultClass: FaultClass): string {
 
 function computeActiveFaults(cfg: FleetConfig, self: HealthSelf, peers: PeerView[], now: number): ActiveFault[] {
   const faults: ActiveFault[] = [];
-  const staleMs = cfg.thresholds.syncStaleMin * 60000;
-
-  for (const [repoName, stat] of Object.entries(self.repos)) {
-    // A SYNC_DEFERRED_PREFIX note is the sync cycle explaining why it is waiting (a lock somebody
-    // holds, a merge somebody left open), shown in /status and raising nothing here. If the wait
-    // goes on, the stale check below is the fault, exactly as it would be with no note at all.
-    if (stat.syncError && !stat.syncError.startsWith(SYNC_DEFERRED_PREFIX)) {
-      faults.push({
-        key: `self-sync-error:${repoName}`,
-        faultClass: 'self-sync-error',
-        urgency: 'critical',
-        message: `${repoName}: sync error — ${stat.syncError}`,
-      });
-    }
-    const gap = stat.lastSyncOkMs === null ? Number.POSITIVE_INFINITY : now - stat.lastSyncOkMs;
-    if (gap > staleMs) {
-      faults.push({
-        key: `self-sync-stale:${repoName}`,
-        faultClass: 'self-sync-stale',
-        urgency: 'normal',
-        message: `${repoName}: sync stale ${formatDuration(gap)}`,
-      });
-    }
-  }
-
-  for (const [repoName, ts] of Object.entries(self.githubPushOkMs)) {
-    const gap = ts === null ? Number.POSITIVE_INFINITY : now - ts;
-    if (gap > GITHUB_PUSH_STALE_MS) {
-      faults.push({
-        key: `github-push-stale:${repoName}`,
-        faultClass: 'github-push-stale',
-        urgency: 'normal',
-        message: `${repoName}: GitHub push stale ${formatDuration(gap)}`,
-      });
-    }
-  }
-
   // Peers that are not present right now, whether or not their absence has earned a fault yet.
   // The admin-lane branch below reads this: one machine being off must not light two alarms.
   const offlinePeers = new Set<string>();
@@ -272,9 +201,8 @@ function computeActiveFaults(cfg: FleetConfig, self: HealthSelf, peers: PeerView
     if (!peer.online) {
       offlinePeers.add(peer.name);
       // A roamer that is shut, asleep or in a bag is doing exactly what a roamer does. Absence
-      // only becomes a fault once it has lasted past peerOfflineAlarmMin -- long enough that what
-      // it now means is "this machine's copy of the work is drifting", which is worth knowing,
-      // rather than "somebody closed a lid", which is not. A peer we have never heard from has no
+      // only becomes a fault once it has lasted past peerOfflineAlarmMin -- long enough that it no
+      // longer means "somebody closed a lid" and is worth knowing. A peer we have never heard from has no
       // duration to measure and is reported straight away; there is no lid to blame.
       const sinceMs = peer.lastSeenMs === null ? Number.POSITIVE_INFINITY : now - peer.lastSeenMs;
       if (sinceMs <= peerOfflineAlarmMs) continue;
@@ -294,14 +222,6 @@ function computeActiveFaults(cfg: FleetConfig, self: HealthSelf, peers: PeerView
         // stays latched and visible in /status and the tray the entire time, and its recovery
         // notification still fires when the peer comes back.
         repeat: false,
-      });
-    } else if (peer.syncStale) {
-      const gap = peerStaleMs(peer, now);
-      faults.push({
-        key: `peer-online-sync-stale:${peer.name}`,
-        faultClass: 'peer-online-sync-stale',
-        urgency: 'normal',
-        message: `${peer.name}: online, sync stale ${formatDuration(gap)}`,
       });
     }
   }
@@ -401,11 +321,10 @@ function computeActiveFaults(cfg: FleetConfig, self: HealthSelf, peers: PeerView
     }
   }
 
-  // Audit-log integrity. Two conditions here mean somebody edited the replicated log rather than
-  // that it drifted: a signature that does not verify, and a chain link that does not name its
-  // predecessor. Entries are signed by the machine that minted them, so neither is an accident.
-  // Separate keys per condition, so a real forgery is not hidden behind an already-firing gap
-  // alarm.
+  // Audit-log integrity. Two conditions here mean somebody edited the log rather than that it was
+  // damaged: a signature that does not verify, and a chain link that does not name its predecessor.
+  // Entries are signed by the machine that minted them, so neither is an accident. Separate keys per
+  // condition, so a real forgery is not hidden behind an already-firing gap alarm.
   const audit = self.auditIntegrity;
   if (audit) {
     if (audit.invalidSignatures > 0) {
@@ -413,7 +332,7 @@ function computeActiveFaults(cfg: FleetConfig, self: HealthSelf, peers: PeerView
         key: 'audit-integrity:signature',
         faultClass: 'audit-integrity',
         urgency: 'critical',
-        message: `${audit.invalidSignatures} audit entr${audit.invalidSignatures === 1 ? 'y' : 'ies'} failed signature verification — the replicated log has been edited`,
+        message: `${audit.invalidSignatures} audit entr${audit.invalidSignatures === 1 ? 'y' : 'ies'} failed signature verification — this machine's audit log has been edited`,
       });
     }
     // A broken chain link is the same class of finding as a bad signature and gets the same
@@ -426,7 +345,7 @@ function computeActiveFaults(cfg: FleetConfig, self: HealthSelf, peers: PeerView
         key: 'audit-integrity:chain',
         faultClass: 'audit-integrity',
         urgency: 'critical',
-        message: `${audit.chainBreaks} broken link(s) in an audit chain — an entry was edited or replaced after that machine's genesis`,
+        message: `${audit.chainBreaks} broken link(s) in an audit chain — an entry was edited or replaced after the chain began`,
       });
     }
     if (audit.unacceptedForks > 0) {
@@ -437,23 +356,14 @@ function computeActiveFaults(cfg: FleetConfig, self: HealthSelf, peers: PeerView
         message: `${audit.unacceptedForks} audit seq fork(s) not in this machine's baseline — two signed entries claim one sequence number`,
       });
     }
-    if (audit.unverifiableSigners > 0) {
-      faults.push({
-        key: 'audit-integrity:signer',
-        faultClass: 'audit-integrity',
-        urgency: 'normal',
-        message: `${audit.unverifiableSigners} audit entr${audit.unverifiableSigners === 1 ? 'y' : 'ies'} from a machine with no enrolled key`,
-      });
-    }
     // THIS machine's own log file is partly unreadable. Distinct from every flag above: those are
-    // verdicts about the replicated log's CONTENT, this one is about local bytes that are no longer
+    // verdicts about the log's CONTENT, this one is about bytes that are no longer
     // entries at all -- the signature of a lost page cache, where a zero-filled region swallows
     // thousands of entries and parses as one malformed line.
     //
     // Reported, never repaired. Trimming the unreadable region would be rewriting an audit log to
     // make an alarm about a damaged audit log go away, which is indistinguishable from what a
-    // machine trimming its own history does. The entries are not necessarily lost -- every one
-    // already flushed lives on in the git-replicated union file, which is the copy that matters.
+    // machine trimming its own history does.
     //
     // Said ONCE, not every alarmRepeatMin: the damage is a fixed historical fact and the count
     // never moves, so repeating it carries no new information. It stays latched in /status and the
@@ -499,7 +409,12 @@ export class Health {
   private async load(): Promise<void> {
     const loaded = await readJsonFile<PersistedState>(this.statePath);
     if (loaded && typeof loaded === 'object' && loaded.faults) {
-      this.state = { faults: loaded.faults, digestDate: loaded.digestDate ?? null };
+      // A fault latched by an older version whose class this one no longer raises is dropped in
+      // silence. Left in, it would be announced as "recovered", which it did not: its check is gone.
+      const faults = Object.fromEntries(
+        Object.entries(loaded.faults).filter(([, f]) => titleFor(f?.faultClass) !== undefined),
+      );
+      this.state = { faults, digestDate: loaded.digestDate ?? null };
     }
   }
 

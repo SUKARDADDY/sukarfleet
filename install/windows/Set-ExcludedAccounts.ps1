@@ -81,8 +81,7 @@ function Test-Elevated {
 # A machine-wide node lets every local account read the console token and write the shared root,
 # because on a personal PC every account is an operator (SECURITY.md). A PC that also runs CI as
 # its own local account, a GitHub Actions runner for example, has one account that is not. Every
-# job it runs could read the token, drive the node, and write synced content that reaches every
-# paired machine. This section keeps named local accounts out and leaves everyone else as they
+# job it runs could read the token and drive the node. This section keeps named local accounts out and leaves everyone else as they
 # were.
 #
 # Each excluded account gets an explicit Deny Modify, which takes away read as well as write, on:

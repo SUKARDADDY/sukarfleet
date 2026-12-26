@@ -183,14 +183,13 @@ describe('upgrading an existing deployment does not silently change behaviour', 
       p,
       JSON.stringify({
         machine: 'alpha',
-        exec: { enabled: true, auditRepo: 'workspace' },
+        exec: { enabled: true },
         admin: { enabled: true, sshUser: 'fleetuser' },
       }),
     );
     // Deliberately NOT calling persistLegacyMigration first.
     const cfg = await loadConfig(p);
     expect(cfg.admin.agentOrigin).toBe('allow');
-    expect(cfg.admin.auditRepo).toBe('workspace');
   });
 
   test('loadConfig alone still fails closed when there is no legacy block', async () => {

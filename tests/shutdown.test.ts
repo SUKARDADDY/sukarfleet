@@ -1,16 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Graceful shutdown: drainChildren (util.ts), the afterKill hook on util.run's own SIGKILL, and the
-// two node.ts pieces shutdown() is built from (scheduleLoop's idle() and the time budget). The
-// failure these exist for: the daemon exited over a running git, the service manager SIGKILLed it,
-// and the index.lock it left wedged a repo for twelve days.
+// Graceful shutdown: drainChildren (util.ts) and the two node.ts pieces shutdown() is built from
+// (scheduleLoop's idle() and the time budget). The failure these exist for: the daemon exited over a
+// running child, the service manager SIGKILLed it, and what the child was writing stayed half done.
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { mkdtemp, mkdir, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { allowChildSpawns, drainChildren, liveChildCount, run, runBytes, RUN_REFUSED_SHUTTING_DOWN } from '../src/util';
-import { reapGitLocks } from '../src/gitlocks';
-import { testScopedLockHolderCheck } from './support/proc-scope';
 import {
   scheduleLoop,
   SHUTDOWN_KILL_WAIT_MS,
@@ -31,26 +28,6 @@ afterEach(async () => {
   await rm(base, { recursive: true, force: true });
 });
 
-async function git(cwd: string, args: string[]) {
-  const r = await run(['git', ...args], { cwd });
-  if (r.code !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr}`);
-  return r;
-}
-
-async function repo(): Promise<string> {
-  const dir = join(base, 'r');
-  await mkdir(dir, { recursive: true });
-  await git(dir, ['init', '-q', '-b', 'main']);
-  await git(dir, ['config', 'user.email', 'r@test']);
-  await git(dir, ['config', 'user.name', 'r']);
-  await git(dir, ['config', 'commit.gpgsign', 'false']);
-  await writeFile(join(dir, 'a.txt'), 'one');
-  await git(dir, ['add', '-A']);
-  await git(dir, ['commit', '-q', '-m', 'base']);
-  await writeFile(join(dir, 'a.txt'), 'two');
-  return dir;
-}
-
 async function exists(p: string): Promise<boolean> {
   try {
     await stat(p);
@@ -69,36 +46,33 @@ async function waitFor(cond: () => Promise<boolean>, timeoutMs = 5000): Promise<
   throw new Error('condition not met in time');
 }
 
-// A git child that holds index.lock for as long as its "editor" runs: `git commit -a` writes the new
-// index into the lock and renames it into place only after the editor exits.
-function commitHoldingLock(dir: string, editor: string) {
-  return run(['git', 'commit', '-a'], { cwd: dir, timeoutMs: 120_000, env: { GIT_EDITOR: editor } });
+// A child that holds `file` while it works, and removes it when it finishes or is told to stop: what
+// any well-behaved tool with a lock or a temp file does.
+function childHolding(file: string, seconds: number) {
+  const script = `f="$1"; trap 'rm -f "$f"; exit 143' TERM; : > "$f"; sleep ${seconds} & wait $!; rm -f "$f"`;
+  return run(['sh', '-c', script, 'sh', file], { timeoutMs: 120_000 });
 }
 
 describe('drainChildren', () => {
-  test('waits for an in-flight git to finish on its own, and leaves no lock', async () => {
-    const dir = await repo();
-    const lock = join(dir, '.git', 'index.lock');
-    const child = commitHoldingLock(dir, 'sleep 1; echo "drained commit" >');
+  test.skipIf(process.platform === 'win32')('waits for an in-flight child to finish on its own', async () => {
+    const lock = join(base, 'lock');
+    const child = childHolding(lock, 1);
     await waitFor(() => exists(lock));
 
     const t0 = Date.now();
     const drained = await drainChildren({ settleMs: 10_000, termGraceMs: 4000, killWaitMs: 2000 });
 
     expect(drained).toEqual({ terminated: 0, killed: 0, abandoned: 0 });
-    expect(Date.now() - t0).toBeGreaterThanOrEqual(500); // it really waited for the commit
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(500); // it really waited
     expect((await child).code).toBe(0);
     expect(await exists(lock)).toBe(false);
-    allowChildSpawns();
-    expect((await git(dir, ['log', '-1', '--format=%s'])).stdout.trim()).toBe('drained commit');
   });
 
-  test('past the bound, SIGTERM: git removes its own lock on the way out', async () => {
-    const dir = await repo();
-    const lock = join(dir, '.git', 'index.lock');
-    // The orphaned editor keeps the output pipe open for a while, which is what termGraceMs has to
+  test.skipIf(process.platform === 'win32')('past the bound, SIGTERM: the child cleans up on the way out', async () => {
+    const lock = join(base, 'lock');
+    // The orphaned sleep keeps the output pipe open for a while, which is what termGraceMs has to
     // cover (util's pipe drain gives up after 2 s).
-    const child = commitHoldingLock(dir, 'sleep 6; true');
+    const child = childHolding(lock, 6);
     await waitFor(() => exists(lock));
 
     const t0 = Date.now();
@@ -111,26 +85,15 @@ describe('drainChildren', () => {
     expect(liveChildCount()).toBe(0);
   });
 
-  test.skipIf(process.platform === 'win32')('a child that ignores SIGTERM is SIGKILLed and its orphaned lock cleared', async () => {
-    const dir = await repo();
-    const lock = join(dir, '.git', 'index.lock');
-    const hooked: number[] = [];
-    const child = runBytes(['sh', '-c', 'trap "" TERM; : > .git/index.lock; exec sleep 30'], {
-      cwd: dir,
-      timeoutMs: 120_000,
-      afterKill: async ({ startedAtMs }) => {
-        hooked.push(startedAtMs);
-        await reapGitLocks(dir, { createdSinceMs: startedAtMs, reason: 'orphaned-by-kill', stamp: 't', holderCheck: testScopedLockHolderCheck });
-      },
-    });
+  test.skipIf(process.platform === 'win32')('a child that ignores SIGTERM is SIGKILLed', async () => {
+    const lock = join(base, 'lock');
+    const child = runBytes(['sh', '-c', 'trap "" TERM; : > "$1"; exec sleep 30', 'sh', lock], { timeoutMs: 120_000 });
     await waitFor(() => exists(lock));
 
     const drained = await drainChildren({ settleMs: 200, termGraceMs: 300, killWaitMs: 5000 });
 
     expect(drained).toEqual({ terminated: 1, killed: 1, abandoned: 0 });
     expect((await child).signalCode).toBe('SIGKILL');
-    expect(hooked).toHaveLength(1);
-    expect(await exists(lock)).toBe(false);
   });
 
   test('a wedged await cannot hold shutdown: the bound wins', async () => {
@@ -140,58 +103,13 @@ describe('drainChildren', () => {
     expect(drained).toEqual({ terminated: 0, killed: 0, abandoned: 0 });
   });
 
-  test('once drained, nothing new is started -- except a step that restores consistency', async () => {
+  test('once drained, nothing new is started', async () => {
     await drainChildren({ settleMs: 0, termGraceMs: 0, killWaitMs: 0 });
     const r = await run(['git', '--version']);
     expect(r.code).toBe(RUN_REFUSED_SHUTTING_DOWN);
     expect(r.stderr).toContain('shutting down');
-    // What syncer.ts's `merge --abort` and gitlocks.ts's lsof/tasklist probes use.
-    expect((await run(['git', '--version'], { evenWhileDraining: true })).code).toBe(0);
     allowChildSpawns();
     expect((await run(['git', '--version'])).code).toBe(0);
-  });
-});
-
-describe('util.run afterKill', () => {
-  test.skipIf(process.platform === 'win32')('runs after the timeout escalation to SIGKILL, and only then', async () => {
-    const calls: string[] = [];
-    // Dies of the SIGTERM: git would have cleaned up after itself, so there is nothing to clear.
-    const polite = await run(['sh', '-c', 'exec sleep 30'], {
-      timeoutMs: 100,
-      killGraceMs: 2000,
-      afterKill: async () => {
-        calls.push('polite');
-      },
-    });
-    expect(polite.code).toBe(124);
-    // Ignores SIGTERM and has to be SIGKILLed.
-    const stubborn = await runBytes(['sh', '-c', 'trap "" TERM; exec sleep 30'], {
-      timeoutMs: 100,
-      killGraceMs: 200,
-      afterKill: async () => {
-        calls.push('stubborn');
-      },
-    });
-    expect(stubborn.code).toBe(124);
-    expect(stubborn.signalCode).toBe('SIGKILL');
-    // Exits normally.
-    await run(['true'], {
-      afterKill: async () => {
-        calls.push('clean');
-      },
-    });
-    expect(calls).toEqual(['stubborn']);
-  });
-
-  test('a hook that throws costs the caller nothing', async () => {
-    const r = await run(['sh', '-c', 'trap "" TERM; exec sleep 30'], {
-      timeoutMs: 100,
-      killGraceMs: 100,
-      afterKill: async () => {
-        throw new Error('boom');
-      },
-    });
-    expect(r.code).toBe(124);
   });
 });
 

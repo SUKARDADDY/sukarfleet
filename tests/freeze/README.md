@@ -25,12 +25,12 @@ So: if a freeze test fails, the change is wrong, not the fixture.
 |------|----------------|
 | `canonicalJson` vectors | Not a wire format — the *input* to every signature. The least obvious and most dangerous item. |
 | Gossip envelope | `{v,machine,tsMs,seq,payload}`, signature excludes `sigB64`. |
-| `x-fleet-auth` header | `"<machine>;<tsMs>;<sigB64>"`, signed over `method \n pathWithQuery \n tsMs \n machine`. |
-| Route surface | `POST /gossip`, `GET /status`, `GET /health`, `/git/*`, `POST /pair/hello`. |
+| `x-fleet-auth` header | Signed requests of the Git sync lane, removed after 0.2. Nothing sends it now; the recording stays. |
+| Route surface | `POST /gossip`, `GET /status`, `GET /health`, `POST /pair/hello`. The recording also lists `/git/*`, which left with Git sync. |
 | Pairing bundle + hello MAC inputs | The `req|` / `res|` prefixes are part of the signed bytes. |
 | exec-local request/response | Easy to mistake for an internal call. It is not — see below. |
 | Endpoint file | Signed and cross-verified like a gossip envelope. |
-| Audit entry | Replicated to every machine; a changed encoding forks the union log. |
+| Audit entry | Signed when written and verified for as long as the log exists; a changed encoding makes every old entry look forged. |
 
 ### The two least obvious entries
 

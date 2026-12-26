@@ -325,49 +325,6 @@ export async function verifyGossip(envelope: GossipEnvelope, publicKeyJwk: JsonW
   return verifyCanonical(rest, sigB64, publicKeyJwk);
 }
 
-// x-fleet-auth value: "<machine>;<tsMs>;<sigB64>", signature over
-// method + "\n" + pathWithQuery + "\n" + tsMs + "\n" + machine.
-export async function buildAuthHeader(
-  method: string,
-  pathWithQuery: string,
-  machine: string,
-  key: MachineKey,
-): Promise<string> {
-  const tsMs = nowMs();
-  const signingString = `${method}\n${pathWithQuery}\n${tsMs}\n${machine}`;
-  const sigB64 = await signBytes(new TextEncoder().encode(signingString), key);
-  return `${machine};${tsMs};${sigB64}`;
-}
-
-export async function verifyAuthHeader(
-  headerValue: string,
-  method: string,
-  pathWithQuery: string,
-  peers: PeerConfig[],
-  nowMsVal: number,
-): Promise<{ ok: boolean; machine?: string; reason?: string }> {
-  const parts = headerValue.split(';');
-  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
-    return { ok: false, reason: 'malformed header' };
-  }
-  const [machine, tsMsStr, sigB64] = parts as [string, string, string];
-
-  const tsMs = Number(tsMsStr);
-  if (!Number.isFinite(tsMs)) return { ok: false, machine, reason: 'malformed timestamp' };
-  if (Math.abs(nowMsVal - tsMs) > AUTH_WINDOW_MS) {
-    return { ok: false, machine, reason: 'timestamp outside window' };
-  }
-
-  const peer = peers.find((p) => p.name === machine);
-  if (!peer) return { ok: false, reason: 'unknown machine' };
-  if (!peer.publicKeyJwk) return { ok: false, machine, reason: 'peer has no public key configured' };
-
-  const signingString = `${method}\n${pathWithQuery}\n${tsMs}\n${machine}`;
-  const ok = await verifyBytes(new TextEncoder().encode(signingString), sigB64, peer.publicKeyJwk);
-  if (!ok) return { ok: false, machine, reason: 'bad signature' };
-  return { ok: true, machine };
-}
-
 // sha256 over canonicalJson(jwk), base64url, first 16 chars. Sync (Node crypto, not WebCrypto)
 // because the pinned signature returns string, not Promise<string>.
 export function publicKeyFingerprint(jwk: JsonWebKey): string {

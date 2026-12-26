@@ -11,7 +11,7 @@
   What that costs, stated rather than discovered later:
 
     - One identity per PC. A machine that already has a per-user node is refused unless you pass
-      -Adopt, which moves that node's identity, config, state and repos over so the machine keeps
+      -Adopt, which moves that node's identity, config and state over so the machine keeps
       its place in the fleet rather than joining it twice.
 
     - Every local account can operate the node. The console token is readable by BUILTIN\Users,
@@ -121,10 +121,6 @@ Set-StrictMode -Version 2.0
 $script:Started = Get-Date
 $script:ServiceFallback = $false
 $script:Transcribing = $false
-# Repos adoption decided to leave where they are. Kept because the service account can change
-# after they were granted access: the LocalService fallback in step 13 has to reach them again.
-$script:KeptRepoPaths = @()
-
 # Get-Sha256Hex is NOT defined here. It lives in install\windows\Pins.ps1, which this script
 # dot-sources in step 2, well before the first hash is taken in step 7. One copy, because two
 # copies of a hashing function is two places for a fix to land in only one of.
@@ -432,8 +428,7 @@ if ($SettingsFile) {
 # A machine-wide node lets every local account read the console token and write the shared root,
 # because on a personal PC every account is an operator (SECURITY.md). A PC that also runs CI as
 # its own local account, a GitHub Actions runner for example, has one account that is not. Every
-# job it runs could read the token, drive the node, and write synced content that reaches every
-# paired machine. This section keeps named local accounts out and leaves everyone else as they
+# job it runs could read the token and drive the node. This section keeps named local accounts out and leaves everyone else as they
 # were.
 #
 # Each excluded account gets an explicit Deny Modify, which takes away read as well as write, on:
@@ -1485,39 +1480,6 @@ function Copy-FileBackup {
   return (Test-Path -LiteralPath (Join-Path $ToDir $leaf))
 }
 
-# What adoption does with one repo, and the sentence that says why.
-#
-#   Move   the repo sits directly under the profile root, or under a subdirectory of it that is
-#          not a dot-directory. A service account has no profile to reach into, so the repo goes
-#          to the shared root and a junction stays where it was.
-#   Keep   any part of the path under the profile is a dot-directory, or the repo is not under
-#          that profile at all. A dot-directory belongs to the tool that made it -- an agent's
-#          memory store, a dotfile source tree -- and that tool looks for it there and nowhere
-#          else, so moving it would break the tool to tidy a path. It stays, and is made
-#          reachable where it is instead.
-#
-# Grant is false only for a repo already under the shared root: steps 5 and 6 gave that tree the
-# service account's ACE and its safe.directory entry already.
-function Get-RepoAdoptionPlan {
-  param([Parameter(Mandatory)] [string] $RepoPath, [Parameter(Mandatory)] [string] $ProfileDir)
-  $full = $RepoPath.TrimEnd('\')
-  $root = $ProfileDir.TrimEnd('\')
-  $shared = $SharedRoot.TrimEnd('\')
-  $cmp = [StringComparison]::OrdinalIgnoreCase
-  if ($full.Equals($shared, $cmp) -or $full.StartsWith($shared + '\', $cmp)) {
-    return @{ Move = $false; Grant = $false; Why = 'it is already under the shared root' }
-  }
-  if (-not $full.StartsWith($root + '\', $cmp)) {
-    return @{ Move = $false; Grant = $true; Why = 'it is outside the profile being adopted' }
-  }
-  foreach ($seg in @($full.Substring($root.Length + 1) -split '\\')) {
-    if ($seg.StartsWith('.')) {
-      return @{ Move = $false; Grant = $true; Why = "it sits under '$seg', which belongs to one account rather than to this machine" }
-    }
-  }
-  return @{ Move = $true; Grant = $false; Why = 'a service has no profile to reach into' }
-}
-
 # Where the adopted node's fleet SSH key really is. admin.keyPath in the adopted config wins; an
 # unset one means the per-user default, ~/.ssh/id_sukarfleet_ed25519. "~" and %USERPROFILE%
 # mean the profile being adopted, not the administrator running this script. Any other %VAR%, or
@@ -1590,40 +1552,6 @@ function Copy-AdoptedSshKey {
 # anything. The caller hands in the directory the config is staged into: the real run stages it
 # under the node directory, and a -Preflight pass stages it under TEMP and deletes it again,
 # because at preflight time the node directory must not come into existence at all.
-# The state of a repository this script is about to adopt, as a list of changed paths, read
-# without letting the repository run anything. This runs elevated, against a tree the adopted
-# account controls: `git status` would run that tree's core.fsmonitor program, and on a stat-dirty
-# file its clean filter, as an administrator. So no porcelain command is used. Three plumbing
-# reads cover what status would have said:
-#   diff-index --cached   staged changes: the index against HEAD, no work tree read at all
-#   diff-files            unstaged changes: by stat alone, never re-hashing, so no filter runs.
-#                         A file that was only touched reads as changed; the refusal says to run
-#                         `git status` as that account, which refreshes the index, and re-run.
-#   ls-files --others     untracked files, through the ignore rules only
-# Every call pins core.fsmonitor off and points core.hooksPath at nothing, from the command line,
-# above anything the repository's own config says. -c safe.directory=* because the repository is
-# owned by the account being adopted, and --no-optional-locks so the -Preflight pass never writes
-# inside it. Returns the changed paths, or a one-element array holding $AdoptGitFailed.
-$AdoptGitFailed = '<git failed>'
-function Get-AdoptedRepoChanges {
-  param([Parameter(Mandatory)] [string] $RepoPath)
-  $inert = @('-c', 'safe.directory=*', '-c', 'core.fsmonitor=false', '-c', "core.hooksPath=$NoHooksDir",
-    '--no-optional-locks', '-C', $RepoPath)
-  $out = @()
-  foreach ($cmd in @(
-      @('diff-index', '--cached', '--name-only', '--no-ext-diff', '--no-textconv', 'HEAD', '--'),
-      @('diff-files', '--name-only', '--no-ext-diff', '--no-textconv', '--'),
-      @('ls-files', '--others', '--exclude-standard'))) {
-    $r = Invoke-Native -Exe 'git' -Arguments ($inert + $cmd)
-    if ($r.ExitCode -ne 0) {
-      Write-Host ($r.Output | Out-String)
-      return ,@($AdoptGitFailed)
-    }
-    $out += @($r.Output | ForEach-Object { ([string] $_).Trim() } | Where-Object { $_ })
-  }
-  return ,@($out | Select-Object -Unique)
-}
-
 function Get-AdoptionPlan {
   param([Parameter(Mandatory)] $Task, [Parameter(Mandatory)] [string] $StageDir)
 
@@ -1645,64 +1573,16 @@ function Get-AdoptionPlan {
   try { $cfg = $raw | ConvertFrom-Json }
   catch { Write-Die "could not read $srcConfig as JSON, so nothing was adopted and nothing was moved." }
 
-  # --- the whole plan, BEFORE anything is stopped or moved -------------------
+  # --- the whole plan, BEFORE anything is stopped or copied ------------------
   # Every refusal that can be known from the config and the disk is taken here, in one pass, while
-  # the old node is still registered and every repository is still where its owner left it. The
-  # loop that moves things further down executes a plan that has already passed: a refusal raised
-  # halfway through that loop would land after the scheduled task was unregistered and after some
-  # repositories had already been renamed, which is the worst moment on this whole path to stop.
-  # The SSH key too: a configured key that cannot be read is a refusal here, in the pass that
-  # -Preflight runs, and not a surprise after the old node is stopped.
+  # the old node is still registered. The SSH key is one: a configured key that cannot be read is a
+  # refusal here, in the pass that -Preflight runs, and not a surprise after the old node is stopped.
+  #
+  # Repositories are not part of it. Versions up to 0.2 synced git repositories, and adoption moved
+  # them into the shared root. Nothing syncs them any more, so they stay exactly where they are, and
+  # a `repos` list in the adopted config is carried over as it is.
   $adoptKey = Resolve-AdoptKeyPath -Cfg $cfg -ProfileDir $profileDir
   if ($adoptKey.Strict) { [void] (Copy-AdoptedSshKey -Key $adoptKey -StageDir $StageDir -Check) }
-
-  $repos = @(Get-Prop -Object $cfg -Name 'repos' -Default @())
-  $repoPlans = @()
-  $claimedDests = @{}
-  foreach ($repo in $repos) {
-    $path = [string] (Get-Prop -Object $repo -Name 'path' -Default '')
-    $name = [string] (Get-Prop -Object $repo -Name 'name' -Default '(unnamed)')
-    if (-not $path) { continue }
-    if (-not (Test-Path -LiteralPath (Join-Path $path '.git'))) {
-      Write-Die "repo '$name' is listed at $path, which is not a git repository. Fix the config or remove the entry, then re-run. Nothing was stopped and nothing was moved."
-    }
-    # Not wrapped in @(...): the function already returns one array (its unary comma keeps an
-    # empty one an array), and a second wrapping turns a clean repository's empty answer into one
-    # element, which reads as one uncommitted change.
-    $dirty = Get-AdoptedRepoChanges -RepoPath $path
-    if ($dirty.Count -eq 1 -and $dirty[0] -eq $AdoptGitFailed) {
-      Write-Die "git could not read the state of '$name' at $path. Nothing was stopped and nothing was moved."
-    }
-    $plan = Get-RepoAdoptionPlan -RepoPath $path -ProfileDir $profileDir
-    if ($dirty.Count -gt 0) {
-      $show = ($dirty | Select-Object -First 10) -join "`n    "
-      # The refusal covers both outcomes. A repo that stays where it is is not moved, but it is
-      # handed to a daemon that will start syncing it, which is no kinder to uncommitted work.
-      $what = 'this install is about to hand that directory to a daemon that syncs it'
-      if ($plan.Move) { $what = 'this install would move that directory' }
-      Write-Die "repo '$name' at $path has $($dirty.Count) uncommitted change(s), and $what. Commit or discard them first, then re-run. A file that was only touched also counts here: running ``git status`` in that repository as its own account clears those. Nothing was stopped and nothing was moved.`n    $show"
-    }
-    $dest = ''
-    if ($plan.Move) {
-      $leaf = Split-Path -Leaf $path.TrimEnd('\')
-      $dest = Join-Path $SharedRoot $leaf
-      if ((Test-Path -LiteralPath $dest) -and @(Get-ChildItem -LiteralPath $dest -Force).Count -gt 0) {
-        Write-Die "'$name' would move to $dest, and there is already something there. Move or remove it, then re-run. Nothing was stopped and nothing was moved."
-      }
-      $key = $dest.ToLowerInvariant()
-      if ($claimedDests.ContainsKey($key)) {
-        Write-Die "'$name' and '$($claimedDests[$key])' would both move to $dest, because they have the same folder name in different places. Rename one of them, or point its config entry somewhere else, then re-run. Nothing was stopped and nothing was moved."
-      }
-      $claimedDests[$key] = $name
-      # A rename needs one volume; the move loop below uses [IO.Directory]::Move and nothing else.
-      $srcRoot = [IO.Path]::GetPathRoot($path)
-      $dstRoot = [IO.Path]::GetPathRoot($dest)
-      if ($srcRoot -ne $dstRoot) {
-        Write-Die "'$name' is on $srcRoot and the shared root is on $dstRoot. Adoption moves a repository by renaming it, which needs one volume. Pick a shared root on $srcRoot, or move the repository yourself and point the config at it, then re-run. Nothing was stopped and nothing was moved."
-      }
-    }
-    $repoPlans += @{ Repo = $repo; Name = $name; Path = $path; Plan = $plan; Dest = $dest }
-  }
 
   return [pscustomobject]@{
     ProfileDir = $profileDir
@@ -1711,7 +1591,6 @@ function Get-AdoptionPlan {
     Raw        = $raw
     Config     = $cfg
     Key        = $adoptKey
-    RepoPlans  = $repoPlans
   }
 }
 
@@ -1781,7 +1660,7 @@ function Test-InstallRefusals {
   # git is asked for here rather than at step 5, where this used to be. Step 5 runs after the
   # node directory, its ACLs and the console token are already on disk, so a machine without git
   # was refused only once it had been half written. The elevated stage needs git, the node shells
-  # out to it for every repo it syncs, and the system config edited in step 5 is written with it.
+  # out to it when it publishes its endpoint file, and the system config edited in step 5 is written with it.
   if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
     Write-Die 'git is not on PATH. Install Git for Windows (winget install --id Git.Git), open a new terminal, then re-run. Nothing was installed.'
   }
@@ -1979,11 +1858,9 @@ if ($TokenCreated) {
 # ---------------------------------------------------------------------------
 
 # The service reads this one and nothing else: GIT_CONFIG_GLOBAL in the service xml points at
-# it. Hooks off, because a repo that syncs in from another machine can carry them and the
-# service account must not run what a peer wrote. This file is the lowest layer, though: a
+# it. Hooks off, because the service account must not run what a repository carries. This file is the lowest layer, though: a
 # repository's own .git/config beats it, so sukarfleet-node.xml also pins core.hooksPath and
-# core.fsmonitor with GIT_CONFIG_COUNT, which beats the repository. autocrlf off, because the tree is shared with
-# Linux machines. The shared root marked safe, because the tree is owned by Administrators and
+# core.fsmonitor with GIT_CONFIG_COUNT, which beats the repository. The shared root marked safe, because the tree is owned by Administrators and
 # git refuses a tree it does not think is yours.
 $serviceGit = @(
   '# Written by install\windows\Install-MachineNode.ps1. The sukarfleet service reads this file'
@@ -2316,98 +2193,6 @@ function Set-MachineConfigPaths {
   $Cfg.notifications | Add-Member -NotePropertyName os -NotePropertyValue $false -Force
 }
 
-# Appends one safe.directory line to a git config unless that exact line is already in it. A
-# repeated [safe] section is legal git config, and rewriting either of these two files is not an
-# option: neither of them is entirely ours.
-function Add-SafeDirectory {
-  param([Parameter(Mandatory)] [string] $ConfigPath, [Parameter(Mandatory)] [string] $GitPath)
-  $text = ''
-  if (Test-Path -LiteralPath $ConfigPath) { $text = Get-Content -LiteralPath $ConfigPath -Raw }
-  if ($null -eq $text) { $text = '' }
-  foreach ($line in @($text -split "`r?`n")) {
-    if ($line.Trim() -eq "directory = $GitPath") { return $false }
-  }
-  $addition = "[safe]`r`n`tdirectory = $GitPath`r`n"
-  if ($text -and -not $text.EndsWith("`n")) { $addition = "`r`n" + $addition }
-  Write-Utf8File -Path $ConfigPath -Content ($text + $addition)
-  return $true
-}
-
-# Resets the ACLs under a tree that has just been renamed into the shared root, so that what is
-# in it inherits the shared root's access rather than keeping the profile owner's.
-#
-# NOT `icacls <root> /reset /T`. icacls walks reparse points: a symlink or a junction inside a
-# repository points somewhere else on this machine, and /T follows it and resets whatever it
-# finds on the other side. These trees are known to contain links -- robocopy refused them by
-# name during adoption ("untrusted mount point") -- so the tree is walked here instead, a
-# reparse point is counted and stepped over rather than entered, and every real item is reset on
-# its own. The root is reset first, without /T, because that is what makes anything created
-# under it later inherit from the shared root.
-#
-# One icacls per item is slower than one icacls per tree. That is the price of not resetting a
-# directory that was never part of this install, and the count below is printed so a long pause
-# reads as work rather than as a hang.
-function Reset-MovedTreeAcl {
-  param([Parameter(Mandatory)] [string] $Root)
-  Invoke-Icacls -Arguments @($Root, '/reset', '/Q') -What "resetting the ACL on $Root"
-  $reset = 0
-  $skipped = 0
-  $stack = New-Object System.Collections.Stack
-  $stack.Push($Root)
-  while ($stack.Count -gt 0) {
-    $dir = [string] $stack.Pop()
-    $children = @()
-    try { $children = @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction Stop) }
-    catch {
-      Write-Warn "could not list $dir while resetting ACLs: $($_.Exception.Message). What is in it keeps the access it had."
-      continue
-    }
-    foreach ($child in $children) {
-      if (($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq [IO.FileAttributes]::ReparsePoint) {
-        $skipped++
-        continue
-      }
-      $r = Invoke-Native -Exe 'icacls.exe' -Arguments @($child.FullName, '/reset', '/Q')
-      if ($r.ExitCode -eq 0) { $reset++ }
-      else { Write-Warn "icacls exited $($r.ExitCode) resetting $($child.FullName); it keeps the access it had." }
-      if ($child.PSIsContainer) { [void] $stack.Push($child.FullName) }
-      if ((($reset + $skipped) % 2000) -eq 0) { Write-Note "  reset $reset item(s) so far under $Root" }
-    }
-  }
-  Write-Note "  reset the ACL on $reset item(s) under $Root, and skipped $skipped reparse point(s), which lead out of this tree"
-}
-
-# A repo that stays where it is has to work for two accounts: the daemon, which runs as the
-# service account and reads the service gitconfig, and the person at the keyboard, who reads the
-# system one. So the service account gets Modify, inherited by what is already in the tree, and
-# the exact path is marked safe in both configs. Inheritance is left alone and the owner is not
-# changed: the directory belongs to the profile it sits in, not to this install.
-function Grant-RepoInPlace {
-  param([Parameter(Mandatory)] [string] $RepoPath)
-  $granted = Grant-SidAccess -Path $RepoPath -Sid $ServiceSid -Rights 'Modify' -Inherit -Soft -What "giving the service account write access to $RepoPath"
-  if (-not $granted) {
-    Write-Warn "the node can read $RepoPath but not sync it until the service account has write access there."
-  }
-  # A repo under a profile sits below directories the service account cannot even pass through:
-  # a profile root admits its owner, SYSTEM and Administrators, and SYSTEM only reached the repo
-  # because it bypasses traverse checks. The service account does not, so every directory from
-  # the profile root down to the repo gets a traverse-only entry for this folder alone, which
-  # opens the path and nothing in it. Seen on a real machine as "not adopted" for exactly the two
-  # repos kept in place, right after the service stopped being SYSTEM.
-  $dir = Split-Path -Parent ($RepoPath.TrimEnd('\'))
-  $root = [IO.Path]::GetPathRoot($RepoPath)
-  while ($dir -and ($dir.Length -gt $root.Length)) {
-    $rel = $dir.Substring($root.Length).Trim('\')
-    if (($rel -split '\\').Count -lt 2) { break }
-    [void] (Grant-SidAccess -Path $dir -Sid $ServiceSid -Rights 'Traverse' -Soft -What "letting the service account pass through $dir")
-    $dir = Split-Path -Parent $dir
-  }
-  $gitPath = $RepoPath.TrimEnd('\') -replace '\\', '/'
-  [void] (Add-SafeDirectory -ConfigPath $ServiceGitConfig -GitPath $gitPath)
-  [void] (Add-SafeDirectory -ConfigPath $SystemGitConfig -GitPath $gitPath)
-  Write-Note "  the service account can write there, and $gitPath is marked safe for the service and for every account on this machine"
-}
-
 # The per-user installer (Install-Sukarfleet.ps1) starts the tray two ways: an HKCU Run value
 # named 'sukarfleet-tray' and a Start menu shortcut named 'sukarfleet console.lnk'. Neither passes
 # --token-file, so after adoption the tray they launch cannot operate the machine-wide node. This
@@ -2503,16 +2288,14 @@ function Invoke-Adoption {
   param([Parameter(Mandatory)] $Task)
 
   # Taken again here, out of the same function the refusals at the top called, and deliberately
-  # not carried over from that pass: minutes have gone by since, a repository can have been
-  # edited in them, and the answer that matters is the one that is true immediately before the
-  # old node is stopped.
+  # not carried over from that pass: minutes have gone by since, and the answer that matters is the
+  # one that is true immediately before the old node is stopped.
   $adoptPlan    = Get-AdoptionPlan -Task $Task -StageDir $AdoptStage
   $profileDir   = [string] $adoptPlan.ProfileDir
   $srcConfigDir = [string] $adoptPlan.ConfigDir
   $srcConfig    = [string] $adoptPlan.ConfigPath
   $raw          = [string] $adoptPlan.Raw
   $cfg          = $adoptPlan.Config
-  $repoPlans    = @($adoptPlan.RepoPlans)
   $srcState     = Join-Path $profileDir '.local\state\sukarfleet'
   $srcSsh       = Join-Path $profileDir '.ssh'
   Write-Step "adopting the per-user node in $profileDir"
@@ -2577,48 +2360,6 @@ function Invoke-Adoption {
     Write-Utf8File -Path $NodeAuthKeys -Content ''
   }
 
-  # --- repos ----------------------------------------------------------------
-  # Executes the plan built above and decides nothing: every refusal this could have raised was
-  # raised before the task was unregistered. Two outcomes, one printed line each, and
-  # Get-RepoAdoptionPlan holds the rule. What decides is where the repo sits: a working tree under
-  # the profile moves into the shared root, and a repo inside a dot-directory of that profile
-  # stays where the tool that owns it expects to find it.
-  foreach ($entry in $repoPlans) {
-    $repo = $entry.Repo
-    $path = [string] $entry.Path
-    $name = [string] $entry.Name
-    $plan = $entry.Plan
-    if (-not $plan.Move) {
-      Write-Step "keeping '$name' where it is at $path : $($plan.Why)"
-      if ($plan.Grant) {
-        Grant-RepoInPlace -RepoPath $path
-        $script:KeptRepoPaths += $path
-      }
-      continue
-    }
-    $dest = [string] $entry.Dest
-    Write-Step "moving '$name' from $path to $dest : $($plan.Why)"
-    # A rename, never a copy: one volume, one atomic call, links kept as links. robocopy /MOVE
-    # deleted files out of the source as it copied them and then refused the tree's symlinks
-    # ("the path cannot be traversed because it contains an untrusted mount point", error 448),
-    # which left a real repository split across both paths. A rename either happens or does not.
-    # The one-volume check is in the plan above, taken before anything was stopped.
-    if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue }
-    try { [IO.Directory]::Move($path, $dest) }
-    catch { Write-Die "could not move '$name' from $path to $dest : $($_.Exception.Message). Nothing was moved." }
-    Reset-MovedTreeAcl -Root $dest
-    # A junction at the old path, so the account that owned this tree keeps its habits: its
-    # shell, its editor and its agent sessions all still find it where it used to be.
-    if (-not (Test-Path -LiteralPath $path)) {
-      $link = Invoke-Native -Exe 'cmd.exe' -Arguments @('/c', 'mklink', '/J', $path, $dest)
-      if ($link.ExitCode -eq 0) { Write-Note "  left a junction at $path" }
-      else { Write-Warn "could not leave a junction at $path : $(($link.Output | Out-String).Trim()). The repo is at $dest." }
-    } else {
-      Write-Warn "$path still exists after the move, so no junction was made there. The repo is at $dest."
-    }
-    $repo | Add-Member -NotePropertyName path -NotePropertyValue $dest -Force
-  }
-
   # --- rewrite the config ---------------------------------------------------
   Set-MachineConfigPaths -Cfg $cfg
   $newJson = (ConvertTo-Json $cfg -Depth 12) + "`r`n"
@@ -2645,8 +2386,6 @@ function New-MachineConfig {
     nodePort      = $NodePort
     networkName   = $NetworkName
     peers         = @()
-    repos         = @()
-    unionPaths    = @('workspace-manifest.json', 'workspace-removals.json')
     easytier      = $easytier
     notifications = [ordered]@{ os = $false }
     admin         = [ordered]@{
@@ -2668,7 +2407,7 @@ function New-MachineConfig {
   $shownIp = $MeshIp
   if (-not $shownIp) { $shownIp = '<unset>' }
   Write-Step "wrote $ConfigFile (machine=$MachineName role=$Role meshIp=$shownIp)"
-  Write-Note '  peers[] is empty by design; pair from the console. repos[] is empty until you add a repo under the shared root.'
+  Write-Note '  peers[] is empty by design; pair from the console.'
 }
 
 if ($doAdopt) {
@@ -2677,28 +2416,6 @@ if ($doAdopt) {
   Write-Note "config exists at $ConfigFile; left untouched."
 } else {
   New-MachineConfig
-}
-
-# Every run, not only an adoption: a repo the config keeps outside the shared root needs the
-# service account let in, and a re-install after the account changed (the LocalService fallback,
-# or an upgrade of this script) has to reach those repos again. Idempotent: an access rule that
-# is already there is merged, and safe.directory lines are added once.
-try {
-  $cfgNow = Get-Content -LiteralPath $ConfigFile -Raw | ConvertFrom-Json
-  $sharedPrefix = $SharedRoot.TrimEnd('\') + '\'
-  foreach ($repo in @(Get-Prop -Object $cfgNow -Name 'repos' -Default @())) {
-    $rp = [string] (Get-Prop -Object $repo -Name 'path' -Default '')
-    if (-not $rp) { continue }
-    if ($rp.StartsWith($sharedPrefix, [StringComparison]::OrdinalIgnoreCase)) { continue }
-    if (-not (Test-Path -LiteralPath $rp)) { Write-Warn "repo path $rp in the config does not exist; nothing to grant there."; continue }
-    if ($script:KeptRepoPaths -notcontains $rp) {
-      Write-Step "repo outside the shared root at $rp : letting the service account in"
-      Grant-RepoInPlace -RepoPath $rp
-      $script:KeptRepoPaths += $rp
-    }
-  }
-} catch {
-  Write-Warn "could not read the repos out of $ConfigFile to grant the service account access: $($_.Exception.Message)"
 }
 
 # Nothing copied in above carries an ACL of its own: every copy is robocopy with /COPY:DAT,
@@ -2873,9 +2590,6 @@ if (-not $serviceUp -and $ServiceAccount -ne 'NT AUTHORITY\LocalService') {
   }
   [void] (Grant-SidAccess -Path $TokenFile -Sid $ServiceSid -Rights 'Read' -Soft -What "letting LocalService read $TokenFile")
   [void] (Grant-SidAccess -Path $ProgramRoot -Sid $ServiceSid -Rights 'ReadAndExecute, WriteAttributes' -Inherit -What "letting LocalService read $ProgramRoot")
-  # A repo adoption left in place was granted to the account this install has just stopped using,
-  # and nothing under a profile inherits from the two roots above.
-  foreach ($kept in $script:KeptRepoPaths) { Grant-RepoInPlace -RepoPath $kept }
   $script:ServiceFallback = $true
   $serviceUp = Install-NodeService -Account $ServiceAccount
 }
@@ -2975,7 +2689,7 @@ Write-Host "  Console:      $uiUrl"
 Write-Host "  Token:        $TokenFile"
 Write-Host '                The console asks for it once. Any account on this machine can read it.'
 Write-Host "  Shared root:  $SharedRoot"
-Write-Host '                Clone the repos you want synced in there, then add them in the console.'
+Write-Host '                A folder every local account can write in. The node keeps nothing there.'
 Write-Host ''
 Write-Host '  It is running now and it starts at boot, with nobody logged in.'
 Write-Host ''

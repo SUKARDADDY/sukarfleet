@@ -1,26 +1,36 @@
 # sukarfleet
 
-**One AI agent across all your machines.**
+**One AI agent, all your machines.**
 
-Your agent has a memory, a workspace, and a set of notes. They live on one laptop. When you sit
-down at a different machine, the agent starts from nothing — same model, same prompts, no idea what
-it did yesterday.
+Your agent runs on one computer. The build it wants to start is on another, the Mac has the only
+simulator, and the box in the closet needs a package installed. Without help, you walk over or you
+open a terminal and do it yourself.
 
-sukarfleet is a small daemon that runs on each of your machines and keeps that state in sync, so the
-agent picks up where it left off regardless of which keyboard you are sitting at.
+sukarfleet is a small daemon that runs on each of your machines and joins them into one fleet. Your
+agent asks it which machines are up, runs a command on any of them, and takes a screenshot of a Mac's
+desktop. You decide how much of that it may do.
 
 ```
   laptop ──────── mesh ──────── desktop
     │                              │
-  agent writes a note          agent recalls it
+  agent asks                  command runs,
+  "is the desktop up?"        result comes back
 ```
 
-It syncs git repositories, so history is preserved, conflicts are real merges rather than
-last-write-wins, and nothing is locked inside a proprietary store.
+- **Presence.** Every machine sends a signed heartbeat. Online means it was heard from in the last
+  minute.
+- **Commands.** An admin lane for machines with a node, and plain SSH access for machines without
+  one. Both are off until you switch them on, and an agent needs a second switch.
+- **A signed audit log.** Each machine records every privileged call, with its reason and its full
+  command line.
+
+It does not move your files. Versions up to 0.2 also synced git repositories between machines. That
+was removed: git and a remote you control do it better. See
+[upgrading from 0.2](docs/OPERATIONS.md#upgrading-from-02-or-older).
 
 ## Status
 
-Early. It runs the maintainers' own two-machine fleet every day, which is the only reason to
+Early. It runs the maintainers' own fleet every day, which is the only reason to
 believe any of it works. Linux is the tested platform; macOS and Windows are implemented and
 untried — see [`docs/PLATFORMS.md`](docs/PLATFORMS.md), which is specific about what that means.
 
@@ -60,10 +70,10 @@ That step adopts the staged mesh secret, installs a SHA256-pinned EasyTier, writ
 already running, and grants the daemon permission to restart that one service. Nothing else.
 
 To remove it: `./install/uninstall.sh`, then `sudo ./install/uninstall.sh --elevated` for the
-root-owned half. It leaves your repositories, your config and your SSH keys alone.
+root-owned half. It leaves your files, your config and your SSH keys alone.
 
-Running it afterwards, including the restart discipline that keeps a repository from being
-corrupted, is [`docs/OPERATIONS.md`](docs/OPERATIONS.md).
+Running it afterwards, including upgrades and what each alarm means, is
+[`docs/OPERATIONS.md`](docs/OPERATIONS.md).
 
 The whole flow, including every failure message and its exit code, is
 [`docs/INSTALL-FLOW.md`](docs/INSTALL-FLOW.md). Other distros are refused by name with the manual
@@ -73,8 +83,7 @@ On Windows, run `sukarfleet-setup-windows-x86_64.exe` from the
 [latest release](https://github.com/SUKARDADDY/sukarfleet/releases) instead. It asks which scope you
 want. **Per-user** runs the daemon as you, from a scheduled task, while you are signed in.
 **Machine-wide** runs it as a Windows service under its own account, from boot, with nobody signed
-in, keeping one fleet identity for the PC and one shared checkout that two accounts can both work
-in. The EXE is not signed yet, so SmartScreen warns; the SHA256 the build prints is the check that
+in, keeping one fleet identity for the PC. The EXE is not signed yet, so SmartScreen warns; the SHA256 the build prints is the check that
 is available. What each scope costs you is in [`docs/PLATFORMS.md`](docs/PLATFORMS.md), and who may
 drive a machine-wide node is in [`SECURITY.md`](SECURITY.md).
 
@@ -94,10 +103,8 @@ The daemon exposes a loopback MCP server. Point your agent at it and it gets:
 
 | Tool | Does |
 |---|---|
-| `fleet.sync_status` | Read the local sync repositories and clock readiness |
 | `fleet.pair_code` / `fleet.pair_redeem` | Pair nodes through MCP using the existing pairing protocol |
-| `fleet.repo_add` | Adopt an existing checkout for peer-only Git sync without restarting |
-| `fleet.peers` | Live peer table — who is online, what is stale |
+| `fleet.peers` | Live peer table — who is online, and when each was last seen |
 | `fleet.tail` | Recent signed audit entries |
 | `fleet.admin_status` | Whether the admin lane is usable, and why not if it isn't |
 | `fleet.admin_run` | Run a privileged command on a paired machine |
@@ -111,10 +118,10 @@ and letting an *agent* use it is a second, separate switch. See
 [`SECURITY.md`](SECURITY.md) — it is written to be useful rather than reassuring, and it states
 plainly what the credential sealing does and does not protect you from.
 
-### Access without repository sync
+### Access without a node
 
 An access-only machine needs SSH and `/usr/bin/perl`, which provides a command deadline.
-It does not need a sukarfleet node, Bun, Git, or any synced repositories. Register it through
+It does not need a sukarfleet node, Bun or Git. Register it through
 `fleet.access_register` with an existing private key and known_hosts file on the originating
 node. The tool verifies file ownership and permissions and requires an existing host-key pin.
 It never learns a host key from an unverified network connection.
@@ -129,12 +136,12 @@ For example, call `fleet.access_register` with:
   "identityFile": "~/.ssh/id_ed25519",
   "knownHostsFile": "~/.ssh/known_hosts",
   "platform": "macos",
-  "reason": "Enable agent access without repository sync"
+  "reason": "Enable agent access"
 }
 ```
 
 Registration writes only `accessTargets` in the origin's config through the server's validated
-config writer. It leaves `peers` and `repos` unchanged. Names cannot overlap full nodes, and
+config writer. It leaves `peers` unchanged. Names cannot overlap full nodes, and
 changing an existing target requires `replace:true`. Registrations belong to that origin;
 agents on another node must call this origin's MCP rather than assume local registration.
 
@@ -160,7 +167,7 @@ Arguments travel as base64 JSON on stdin, outside the remote shell's command lin
 the child command line to 32,766 characters. Invoke `.exe` or `.com` programs; use `cmd.exe`
 explicitly for batch files. `asRoot:true` is refused on Windows. This is account access, with
 the account's existing rights, rather than the sudo-based `fleet.admin_run` lane. A full node
-can also have a matching SSH access registration; its mesh pairing and sync stay in place.
+can also have a matching SSH access registration; its mesh pairing stays in place.
 An explicit completion record preserves the child's exit code even when the Windows SSH shell
 maps nonzero exits to 1. The origin retains that bounded record after output truncation. A missing
 record or a failed SSH connection leaves completion unknown and is never automatically retried.
@@ -188,20 +195,12 @@ bun run src/mcp-client.ts fleet.run @command.json
 
 ```jsonc
 {
-  "repos": [
-    { "name": "memory", "path": "~/.agent/memory" },
-    { "name": "workspace", "path": "~/work" }
-  ],
-  "unionPaths": ["shared-log.jsonl"],   // union-merged instead of newest-wins
   "admin": {
     "enabled": false,                    // the lane itself
     "agentOrigin": "refuse"              // whether an agent may drive it
   }
 }
 ```
-
-Any directory can be a synced repo. Sync moves whatever is in it — including secrets, if you put
-them there.
 
 ## Development
 

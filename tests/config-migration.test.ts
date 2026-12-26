@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
-// The exec block drops with the signed-job ceremony, and two fields that surviving code reads used
-// to live inside it. Neither failure is loud:
-//
-//   admin.auditRepo  gates the audit union flush. Lose it and the audit log simply stops reaching
-//                    the synced union file. Nothing raises; the file just stops growing.
-//   mcpPort          the loopback MCP listen port -- the agent's whole way in.
+// The exec block dropped with the signed-job ceremony, and a field that surviving code reads used
+// to live inside it: mcpPort, the loopback MCP listen port -- the agent's whole way in. Git sync
+// dropped later, and its settings are still in every config written before that.
 //
 // These tests run against the SHAPE of a real deployed config (values sanitized), because that is
 // the shape the migration actually has to survive on cutover day.
@@ -14,7 +11,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { configDir, defaultConfig, loadConfig, persistLegacyMigration, secretsDir } from '../src/config';
+import { configDir, defaultConfig, loadConfig, patchConfig, persistLegacyMigration, retiredSyncRepos, secretsDir } from '../src/config';
 
 const dirs: string[] = [];
 
@@ -31,7 +28,7 @@ afterEach(() => {
 });
 
 // The shape of a real deployed config, values sanitized. Note what it carries: a full legacy exec
-// block with enabled:true, and an admin block that does NOT mention auditRepo.
+// block with enabled:true, and the settings of the Git sync that no longer exists.
 function deployedShape(): Record<string, unknown> {
   return {
     machine: 'alpha',
@@ -68,12 +65,6 @@ describe('a config from the pre-extraction daemon still loads', () => {
     expect(cfg.admin.enabled).toBe(true);
   });
 
-  test('exec.auditRepo is migrated to admin.auditRepo', async () => {
-    const cfg = await loadConfig(writeConfig(deployedShape()));
-    // Without this, the audit union flush silently stops.
-    expect(cfg.admin.auditRepo).toBe('workspace');
-  });
-
   test('mcpPort falls back to its default when the legacy block never set one', async () => {
     const cfg = await loadConfig(writeConfig(deployedShape()));
     expect(cfg.mcpPort).toBe(7719);
@@ -91,18 +82,10 @@ describe('a config from the pre-extraction daemon still loads', () => {
     delete raw.exec;
     const cfg = await loadConfig(writeConfig(raw));
     expect(cfg.mcpPort).toBe(7719);
-    expect(cfg.admin.auditRepo ?? null).toBeNull();
   });
 });
 
 describe('the new locations are authoritative', () => {
-  test('admin.auditRepo wins over legacy exec.auditRepo', async () => {
-    const raw = deployedShape();
-    (raw.admin as Record<string, unknown>).auditRepo = 'memory';
-    const cfg = await loadConfig(writeConfig(raw));
-    expect(cfg.admin.auditRepo).toBe('memory');
-  });
-
   test('top-level mcpPort wins over legacy exec.mcpPort', async () => {
     const raw = deployedShape();
     raw.mcpPort = 7900;
@@ -110,13 +93,34 @@ describe('the new locations are authoritative', () => {
     const cfg = await loadConfig(writeConfig(raw));
     expect(cfg.mcpPort).toBe(7900);
   });
+});
 
-  test('an explicit admin.auditRepo of null is honoured, not treated as absent', async () => {
-    const raw = deployedShape();
-    (raw.admin as Record<string, unknown>).auditRepo = null;
-    const cfg = await loadConfig(writeConfig(raw));
-    // Explicitly opting out must not silently fall back to the legacy value.
-    expect(cfg.admin.auditRepo).toBeNull();
+describe('a config that still carries the settings of the removed Git sync', () => {
+  const withSync = (): Record<string, unknown> => ({
+    ...deployedShape(),
+    intervals: { syncSec: 120 },
+    thresholds: { syncStaleMin: 30, staleGitLockMin: 10 },
+    admin: { sshUser: 'fleet', uiEnabled: true, enabled: true, auditRepo: 'workspace', agentOrigin: 'refuse' },
+  });
+
+  test('loads, and names the repositories the daemon must say are no longer synced', async () => {
+    const cfg = await loadConfig(writeConfig(withSync()));
+    expect(retiredSyncRepos(cfg)).toEqual(['workspace', 'memory']);
+    expect(retiredSyncRepos(defaultConfig('alpha'))).toEqual([]);
+  });
+
+  test('a malformed leftover does not stop the daemon from starting', async () => {
+    for (const repos of ['nonsense', null, 7, [null, 'x', { path: '/tmp/a' }]]) {
+      const cfg = await loadConfig(writeConfig({ ...withSync(), repos, unionPaths: 5, thresholds: { syncStaleMin: 'soon' } }));
+      expect(retiredSyncRepos(cfg)).toEqual(Array.isArray(repos) ? ['(unnamed)', '(unnamed)', '(unnamed)'] : []);
+    }
+  });
+
+  test('a write by this version leaves every one of them in the file, so 0.2 can be put back', async () => {
+    const p = writeConfig(withSync());
+    const before = JSON.parse(readFileSync(p, 'utf8')) as Record<string, unknown>;
+    await patchConfig((raw) => { raw.nodePort = 7711; }, p);
+    expect(JSON.parse(readFileSync(p, 'utf8'))).toEqual({ ...before, nodePort: 7711 });
   });
 });
 
@@ -252,7 +256,7 @@ describe('persisting the migration', () => {
     expect(changed).toBe(true);
 
     const after = JSON.parse(readFileSync(p, 'utf8')) as Record<string, unknown>;
-    expect((after.admin as Record<string, unknown>).auditRepo).toBe('workspace');
+    expect((after.admin as Record<string, unknown>).agentOrigin).toBe('allow');
     // Deliberately NOT deleted: an inert unknown block costs nothing, and leaving it means a
     // rollback to the pre-extraction daemon finds its config exactly as it left it.
     expect(after.exec).toBeDefined();
@@ -278,7 +282,7 @@ describe('persisting the migration', () => {
     const p = writeConfig(deployedShape());
     await persistLegacyMigration(p);
     const cfg = await loadConfig(p);
-    expect(cfg.admin.auditRepo).toBe('workspace');
+    expect(cfg.admin.agentOrigin).toBe('allow');
     expect(cfg.mcpPort).toBe(7719);
   });
 });
@@ -291,7 +295,7 @@ describe('thresholds.peerOfflineAlarmMin: inherited by every config already on d
     raw.thresholds = { syncStaleMin: 30, alarmRepeatMin: 30, peerOfflineFactor: 3, clockSkewMaxMs: 5000, wedgePolls: 3 };
     const cfg = await loadConfig(writeConfig(raw));
     expect(cfg.thresholds.peerOfflineAlarmMin).toBe(720);
-    expect(cfg.thresholds.syncStaleMin).toBe(30);
+    expect(cfg.thresholds.wedgePolls).toBe(3);
   });
 
   test('zero is a setting, not a validation failure', async () => {

@@ -17,13 +17,13 @@ import {
   AUDIT_KIND_JOB_ISSUED,
   AuditLog,
   GENESIS_PREV,
+  allSeqForks,
   allSeqGaps,
+  checkLocalLog,
   crossCheckAuditLog,
-  flushLocalToUnion,
   gapFingerprint,
   loadForkBaseline,
   loadGapBaseline,
-  regenerateUnionLog,
   seqGapsOf,
   writeForkBaseline,
   writeGapBaseline,
@@ -283,11 +283,7 @@ describe('crossCheckAuditLog: the hash chain from genesis forward', () => {
     const e3 = await makeEntry('alpha', key, 3, 'probe', { i: 3 }, 1_000_000, digestOf(forkB));
     const e4 = await makeEntry('alpha', key, 4, 'probe', { i: 4 }, 1_000_000, digestOf(e3));
 
-    const dir = await mkdtemp(join(tmpdir(), 'sukarfleet-audit-chainfork-'));
-    const path = join(dir, 'union.jsonl');
-    await Bun.write(path, `${canonicalJson(forkA)}\n${canonicalJson(forkB)}\n`);
-    const fingerprints = (await regenerateUnionLog(path)).forks.map((f) => f.fingerprint);
-    await rm(dir, { recursive: true, force: true });
+    const fingerprints = allSeqForks([forkA, forkB]).map((f) => f.fingerprint);
 
     const report = await crossCheckAuditLog([old1, forkA, forkB, e3, e4], {
       nowMs: NOW,
@@ -319,11 +315,7 @@ describe('crossCheckAuditLog: the hash chain from genesis forward', () => {
     const forkA = await makeEntry('alpha', key, 2, 'probe', { i: '2a' }, 1_000_000, digestOf(e1));
     const forkB = await makeEntry('alpha', key, 2, 'probe', { i: '2b' }, 1_000_000, digestOf(e1));
 
-    const dir = await mkdtemp(join(tmpdir(), 'sukarfleet-audit-chainfork2-'));
-    const path = join(dir, 'union.jsonl');
-    await Bun.write(path, `${canonicalJson(forkA)}\n${canonicalJson(forkB)}\n`);
-    const accepted = new Set((await regenerateUnionLog(path)).forks.map((f) => f.fingerprint));
-    await rm(dir, { recursive: true, force: true });
+    const accepted = new Set(allSeqForks([forkA, forkB]).map((f) => f.fingerprint));
 
     for (const parent of [forkA, forkB]) {
       const e3 = await makeEntry('alpha', key, 3, 'probe', { i: 3 }, 1_000_000, digestOf(parent));
@@ -345,9 +337,8 @@ describe('crossCheckAuditLog: the hash chain from genesis forward', () => {
     expect(bad.flags.filter((f) => f.kind === 'chain-broken')).toHaveLength(1);
   });
 
-  // DENIAL OF FORENSICS, and the reason the chain pass runs over verified entries only. The union
-  // file is git-synced, so anyone who can write the shared repo can append a line to it -- they
-  // just cannot sign one. Before the fix, an UNSIGNED line at seq 0 carrying prev:'genesis' set
+  // DENIAL OF FORENSICS, and the reason the chain pass runs over verified entries only. Anyone who
+  // can write the file can append a line to it -- they just cannot sign one. Before the fix, an UNSIGNED line at seq 0 carrying prev:'genesis' set
   // this machine's genesis to 0, and every honest pre-chain entry above it was then "missing" the
   // link it was never supposed to have: six alarms from one injected line, with the single true
   // finding buried among them. Six is not a magic number; it is however many entries the machine
@@ -418,286 +409,131 @@ describe('crossCheckAuditLog: the hash chain from genesis forward', () => {
   });
 });
 
-describe('regenerateUnionLog: canonical regenerator', () => {
-  test('sorts by (machine,seq) and dedups exact-duplicate lines', async () => {
-    const popKey = await freshKey('alpha');
-    const laptopKey = await freshKey('beta');
-    const p1 = await makeEntry('alpha', popKey, 1, AUDIT_KIND_JOB_ISSUED, { jobId: 'j1' });
-    const p2 = await makeEntry('alpha', popKey, 2, AUDIT_KIND_JOB_ISSUED, { jobId: 'j2' });
-    const l1 = await makeEntry('beta', laptopKey, 1, AUDIT_KIND_JOB_EXECUTED, { jobId: 'j1', originMachine: 'alpha' });
-
-    const dir = await mkdtemp(join(tmpdir(), 'sukarfleet-audit-union-'));
-    const path = join(dir, 'audit-log.jsonl');
-    // Simulate a raw git line-union merge: out of order, with an exact-duplicate line (both
-    // sides of the merge already had p1 from a prior sync round).
-    const raw = [canonicalJson(l1), canonicalJson(p2), canonicalJson(p1), canonicalJson(p1)].join('\n') + '\n';
-    await Bun.write(path, raw);
-
-    const res = await regenerateUnionLog(path);
-    expect(res.droppedDuplicates).toBe(1);
-    expect(res.droppedMalformed).toBe(0);
-    expect(res.conflictingForks).toBe(0);
-    expect(res.changed).toBe(true);
-    expect(res.entries.map((e) => `${e.machine}:${e.seq}`)).toEqual(['alpha:1', 'alpha:2', 'beta:1']);
-
-    const content = await Bun.file(path).text();
-    const lines = content.split('\n').filter((l) => l.length > 0);
-    expect(lines).toEqual([canonicalJson(p1), canonicalJson(p2), canonicalJson(l1)]);
-    expect(content.endsWith('\n')).toBe(true);
-
-    await rm(dir, { recursive: true, force: true });
-  });
-
-  test('PRESERVES both sides of a same-(machine,seq) fork rather than silently evicting one (audit-fork-eviction)', async () => {
+describe('allSeqForks', () => {
+  test('finds different entries under one seq, and ignores a line that merely appears twice', async () => {
     const key = await freshKey('beta');
-    const forkA = await makeEntry('beta', key, 1, AUDIT_KIND_JOB_EXECUTED, { jobId: 'job-a', originMachine: 'alpha' });
-    const forkB = await makeEntry('beta', key, 1, AUDIT_KIND_JOB_EXECUTED, { jobId: 'job-b', originMachine: 'alpha' });
-    expect(canonicalJson(forkA)).not.toBe(canonicalJson(forkB));
-
-    const dir = await mkdtemp(join(tmpdir(), 'sukarfleet-audit-union-'));
-    const path = join(dir, 'audit-log.jsonl');
-    await Bun.write(path, [canonicalJson(forkA), canonicalJson(forkB)].join('\n') + '\n');
-
-    const res = await regenerateUnionLog(path);
-    expect(res.conflictingForks).toBe(1);
-    // A fork is NOT a duplicate: nothing was dropped. The old lexicographic tie-break kept only
-    // the smaller-bytes line, so anyone with write access to the shared repo could evict a
-    // genuine signed entry by appending a same-key line that sorts below it (an unsigned entry
-    // with sigB64:"" sorts below almost anything). Both sides must survive into the file so
-    // crossCheckAuditLog's seq-fork detection can flag the tamper.
-    expect(res.droppedDuplicates).toBe(0);
-    expect(res.entries).toHaveLength(2);
-    expect(res.entries.map((e) => (e.detail as { jobId: string }).jobId).sort()).toEqual(['job-a', 'job-b']);
-
-    // Re-running is still idempotent even though the input was a real fork, not a plain duplicate.
-    const again = await regenerateUnionLog(path);
-    expect(again.changed).toBe(false);
-    expect(again.entries.map((e) => canonicalJson(e))).toEqual(res.entries.map((e) => canonicalJson(e)));
-
-    await rm(dir, { recursive: true, force: true });
-  });
-
-  // Entries are signed over their seq, so a fork already written can never be renumbered away:
-  // the historical ones are permanent. Without a baseline the warning fires forever and stops
-  // being read, which is exactly how a real forked key would slip past.
-  test('an accepted fork stops warning; a new variant under the same key alarms again (audit-fork-baseline)', async () => {
-    const key = await freshKey('beta');
-    const forkA = await makeEntry('beta', key, 1, AUDIT_KIND_JOB_EXECUTED, { jobId: 'job-a', originMachine: 'alpha' });
-    const forkB = await makeEntry('beta', key, 1, AUDIT_KIND_JOB_EXECUTED, { jobId: 'job-b', originMachine: 'alpha' });
-
-    const dir = await mkdtemp(join(tmpdir(), 'sukarfleet-audit-baseline-'));
-    const path = join(dir, 'audit-log.jsonl');
-    await Bun.write(path, [canonicalJson(forkA), canonicalJson(forkB)].join('\n') + '\n');
-
-    const before = await regenerateUnionLog(path);
-    expect(before.conflictingForks).toBe(1);
-    expect(before.unacceptedForks).toBe(1);
-
-    await writeForkBaseline(before.forks.map((f) => f.fingerprint));
-    expect((await loadForkBaseline()).size).toBe(1);
-
-    const after = await regenerateUnionLog(path);
-    // Still reported as a fork -- accepting it does not erase it, only silences the alarm.
-    expect(after.conflictingForks).toBe(1);
-    expect(after.unacceptedForks).toBe(0);
-    expect(after.entries).toHaveLength(2);
-
-    // A THIRD line under the accepted key changes the variant set, so the fingerprint no longer
-    // matches and it is a fresh, unaccepted fork.
-    const forkC = await makeEntry('beta', key, 1, AUDIT_KIND_JOB_EXECUTED, { jobId: 'job-c', originMachine: 'alpha' });
-    await Bun.write(path, (await Bun.file(path).text()) + canonicalJson(forkC) + '\n');
-    const third = await regenerateUnionLog(path);
-    expect(third.conflictingForks).toBe(1);
-    expect(third.unacceptedForks).toBe(1);
-
-    await rm(dir, { recursive: true, force: true });
-  });
-
-  test('re-running over its own output is a no-op (idempotent, changed:false)', async () => {
-    const key = await freshKey('alpha');
-    const e1 = await makeEntry('alpha', key, 1, AUDIT_KIND_JOB_ISSUED, { jobId: 'j1' });
-    const dir = await mkdtemp(join(tmpdir(), 'sukarfleet-audit-union-'));
-    const path = join(dir, 'audit-log.jsonl');
-    await Bun.write(path, canonicalJson(e1) + '\n');
-
-    const first = await regenerateUnionLog(path);
-    expect(first.changed).toBe(false); // already canonical
-
-    const second = await regenerateUnionLog(path);
-    expect(second.changed).toBe(false);
-    expect(second.entries).toHaveLength(1);
-
-    await rm(dir, { recursive: true, force: true });
-  });
-
-  test('skips malformed / non-AuditEntry-shaped lines without throwing', async () => {
-    const key = await freshKey('alpha');
-    const e1 = await makeEntry('alpha', key, 1, AUDIT_KIND_JOB_ISSUED, { jobId: 'j1' });
-    const dir = await mkdtemp(join(tmpdir(), 'sukarfleet-audit-union-'));
-    const path = join(dir, 'audit-log.jsonl');
-    const raw = ['not json at all', JSON.stringify({ v: 1, machine: 'x' }), canonicalJson(e1), ''].join('\n');
-    await Bun.write(path, raw);
-
-    const res = await regenerateUnionLog(path);
-    expect(res.droppedMalformed).toBe(2);
-    expect(res.entries).toHaveLength(1);
-    expect(res.entries[0]!.machine).toBe('alpha');
-
-    await rm(dir, { recursive: true, force: true });
-  });
-
-  test('missing file regenerates to empty content without throwing', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'sukarfleet-audit-union-'));
-    const path = join(dir, 'does-not-exist.jsonl');
-    const res = await regenerateUnionLog(path);
-    expect(res.entries).toHaveLength(0);
-    expect(res.changed).toBe(false);
-    await rm(dir, { recursive: true, force: true });
-  });
-
-  test('two independent appenders converge byte-identical regardless of merge order', async () => {
-    const popKey = await freshKey('alpha');
-    const laptopKey = await freshKey('beta');
-    const p1 = await makeEntry('alpha', popKey, 1, AUDIT_KIND_JOB_ISSUED, { jobId: 'j1', targetMachine: 'beta' });
-    const p2 = await makeEntry('alpha', popKey, 2, AUDIT_KIND_JOB_ISSUED, { jobId: 'j2', targetMachine: 'beta' });
-    const l1 = await makeEntry('beta', laptopKey, 1, AUDIT_KIND_JOB_EXECUTED, { jobId: 'j1', originMachine: 'alpha' });
-
-    const dir = await mkdtemp(join(tmpdir(), 'sukarfleet-audit-union-'));
-    // Side A merged with alpha's own entries first, then beta's.
-    const pathA = join(dir, 'a.jsonl');
-    await Bun.write(pathA, [canonicalJson(p1), canonicalJson(p2), canonicalJson(l1)].join('\n') + '\n');
-    // Side B merged with beta's entry first, plus a duplicate line git's union merge left
-    // behind, in a different order entirely.
-    const pathB = join(dir, 'b.jsonl');
-    await Bun.write(pathB, [canonicalJson(l1), canonicalJson(p2), canonicalJson(p1), canonicalJson(l1)].join('\n') + '\n');
-
-    const resA = await regenerateUnionLog(pathA);
-    const resB = await regenerateUnionLog(pathB);
-
-    const contentA = await Bun.file(pathA).text();
-    const contentB = await Bun.file(pathB).text();
-    expect(contentA).toBe(contentB);
-    expect(resA.entries.map((e) => canonicalJson(e))).toEqual(resB.entries.map((e) => canonicalJson(e)));
-
-    await rm(dir, { recursive: true, force: true });
+    const a = await makeEntry('beta', key, 1, 'probe', { i: 'a' });
+    const b = await makeEntry('beta', key, 1, 'probe', { i: 'b' });
+    const c = await makeEntry('beta', key, 2, 'probe', { i: 'c' });
+    expect(allSeqForks([a, a, c, c])).toEqual([]);
+    const forks = allSeqForks([a, b, c, a]);
+    expect(forks.map((f) => f.key)).toEqual(['beta 1']);
+    // Keyed by the set of variants, not by their order in the file.
+    expect(allSeqForks([b, a])).toEqual(forks);
   });
 });
 
-describe('flushLocalToUnion', () => {
-  test('copies local entries into the union file and regenerates it', async () => {
+describe('checkLocalLog', () => {
+  const localPath = () => join(stateRoot, 'audit-log.jsonl');
+  const check = (key: MachineKey, verifiedDigests?: Set<string>) =>
+    checkLocalLog(key.machine, key.publicKeyJwk, { nowMs: 2_000_000, verifiedDigests });
+  async function writtenLog(key: MachineKey, n: number): Promise<string[]> {
+    const alog = new AuditLog(key.machine, key);
+    for (let i = 1; i <= n; i++) await alog.append('probe', { i });
+    return (await Bun.file(localPath()).text()).trimEnd().split('\n');
+  }
+
+  test('a missing log and an honest one are both clean', async () => {
     const key = await freshKey('alpha');
-    const alog = new AuditLog('alpha', key);
-    await alog.append(AUDIT_KIND_JOB_ISSUED, { jobId: 'j1', targetMachine: 'beta' });
-    await alog.append(AUDIT_KIND_JOB_ISSUED, { jobId: 'j2', targetMachine: 'beta' });
-
-    const dir = await mkdtemp(join(tmpdir(), 'sukarfleet-audit-union-'));
-    const unionPath = join(dir, 'nested', 'audit-log.jsonl'); // parent dir must be created for us
-
-    const res = await flushLocalToUnion(unionPath);
-    expect(res.entries).toHaveLength(2);
-    expect(res.entries.map((e) => e.seq)).toEqual([1, 2]);
-
-    // Re-flushing re-appends the same local lines (flushLocalToUnion keeps no "already
-    // flushed" cursor by design) -- the file is rewritten (changed:true, since the
-    // just-appended raw copy briefly had 4 lines), but the regenerator dedups back down to
-    // the same two canonical entries either way.
-    const again = await flushLocalToUnion(unionPath);
-    expect(again.entries).toHaveLength(2);
-    expect(again.droppedDuplicates).toBe(2);
-    expect(again.entries.map((e) => canonicalJson(e))).toEqual(res.entries.map((e) => canonicalJson(e)));
-
-    await rm(dir, { recursive: true, force: true });
+    expect(await check(key)).toEqual({ entries: 0, damage: { malformedLines: 0, malformedBytes: 0, totalBytes: 0 }, flags: [] });
+    await writtenLog(key, 4);
+    const report = await check(key);
+    expect(report.entries).toBe(4);
+    expect(report.flags).toEqual([]);
+    expect(report.damage.malformedLines).toBe(0);
   });
 
-  test('reports a NUL-blasted local log instead of silently skipping it', async () => {
+  test('an entry edited on disk is caught, and the file is left exactly as it was', async () => {
+    const key = await freshKey('alpha');
+    const lines = await writtenLog(key, 4);
+    lines[1] = lines[1]!.replace('"i":2', '"i":9');
+    const edited = lines.join('\n') + '\n';
+    await Bun.write(localPath(), edited);
+    const kinds = (await check(key)).flags.map((f) => f.kind);
+    expect(kinds).toContain('signature-invalid');
+    expect(await Bun.file(localPath()).text()).toBe(edited);
+  });
+
+  test('an entry removed from the middle is a gap, until a person accepts exactly that gap', async () => {
+    const key = await freshKey('alpha');
+    const lines = await writtenLog(key, 5);
+    await Bun.write(localPath(), [lines[0], lines[1], lines[3], lines[4]].join('\n') + '\n');
+    expect((await check(key)).flags.map((f) => f.kind)).toEqual(['seq-gap']);
+
+    await writeGapBaseline([gapFingerprint('alpha', 2, 4)]);
+    expect((await check(key)).flags).toEqual([]);
+
+    await Bun.write(localPath(), [lines[0], lines[1], lines[4]].join('\n') + '\n');
+    expect((await check(key)).flags.map((f) => f.kind)).toEqual(['seq-gap']);
+  });
+
+  // Entries are signed over their seq, so a fork already written can never be renumbered away: the
+  // historical ones are permanent. Without a baseline the warning fires forever and stops being
+  // read, which is exactly how a real forked key would slip past.
+  test('an accepted fork stops warning; a new variant under the same seq alarms again', async () => {
+    const key = await freshKey('alpha');
+    const a = await makeEntry('alpha', key, 1, 'probe', { i: 'a' });
+    const b = await makeEntry('alpha', key, 1, 'probe', { i: 'b' });
+    await Bun.write(localPath(), `${canonicalJson(a)}\n${canonicalJson(b)}\n`);
+    expect((await check(key)).flags.map((f) => f.kind)).toEqual(['seq-fork']);
+
+    await writeForkBaseline(allSeqForks([a, b]).map((f) => f.fingerprint));
+    expect((await loadForkBaseline()).size).toBe(1);
+    expect((await check(key)).flags).toEqual([]);
+
+    const c = await makeEntry('alpha', key, 1, 'probe', { i: 'c' });
+    await Bun.write(localPath(), [a, b, c].map((e) => canonicalJson(e)).join('\n') + '\n');
+    expect((await check(key)).flags.map((f) => f.kind)).toEqual(['seq-fork']);
+  });
+
+  test('a NUL-blasted log reports its damage in bytes, and still judges what survived', async () => {
     // Reproduces the shape of real damage. An unclean shutdown loses the page cache but keeps the
     // inode's size, so the file comes back the right length and full of zeros. NUL is not a
-    // newline, so the whole lost region is ONE unreadable line -- which is why this asserts on
-    // bytes. Before this, the count was computed on this path and thrown away, so a local log
-    // could lose 88% of itself and the daemon would say nothing on that read or any read after.
+    // newline, so the whole lost region is ONE unreadable line -- which is why this asserts on bytes.
     const key = await freshKey('alpha');
-    const alog = new AuditLog('alpha', key);
-    await alog.append(AUDIT_KIND_JOB_ISSUED, { jobId: 'j1', targetMachine: 'beta' });
-    await alog.append(AUDIT_KIND_JOB_ISSUED, { jobId: 'j2', targetMachine: 'beta' });
-
-    const localPath = join(stateRoot, 'audit-log.jsonl');
-    const lines = (await Bun.file(localPath).text()).split('\n');
-    // Zero-fill the region that held seq 1, exactly as a lost page cache does: the file keeps its
-    // length, the bytes become NULs, and the entry that lived there is gone for good.
-    const damaged = `${'\0'.repeat(4096)}\n${lines.slice(1).join('\n')}`;
-    await Bun.write(localPath, damaged);
-
-    const dir = await mkdtemp(join(tmpdir(), 'sukarfleet-audit-damaged-'));
-    const unionPath = join(dir, 'union.jsonl');
-    const res = await flushLocalToUnion(unionPath);
-
-    expect(res.localLog.malformedLines).toBe(1);
-    expect(res.localLog.malformedBytes).toBe(4096);
-    expect(res.localLog.totalBytes).toBe(damaged.length);
-
-    // What survived still flushes. Damage is reported, never a reason to stop copying the readable
-    // entries into the replicated log -- that log is the copy that outlives this machine.
-    expect(res.entries).toHaveLength(1);
-    expect(res.entries[0]!.seq).toBe(2);
-
-    // And nothing was repaired: the damaged bytes are still exactly where they were.
-    expect(await Bun.file(localPath).text()).toBe(damaged);
-
-    await rm(dir, { recursive: true, force: true });
+    const lines = await writtenLog(key, 2);
+    const damaged = `${'\0'.repeat(4096)}\n${lines[1]}\n`;
+    await Bun.write(localPath(), damaged);
+    const report = await check(key);
+    expect(report.damage).toEqual({ malformedLines: 1, malformedBytes: 4096, totalBytes: damaged.length });
+    expect(report.entries).toBe(1);
+    expect(report.flags.map((f) => f.kind)).toEqual(['seq-gap']); // the entry at seq 1 is gone
+    expect(await Bun.file(localPath()).text()).toBe(damaged);
   });
 
-  test('an undamaged local log reports zero damage', async () => {
-    const key = await freshKey('alpha');
-    const alog = new AuditLog('alpha', key);
-    await alog.append(AUDIT_KIND_JOB_ISSUED, { jobId: 'j1', targetMachine: 'beta' });
+  test('a renamed machine is not accused: the old name\'s entries are neither judged nor missing', async () => {
+    const before = await freshKey('alpha');
+    await writtenLog(before, 3);
+    const after = await freshKey('gamma');
+    await new AuditLog('gamma', after).append('probe', { i: 4 });
+    expect((await check(after)).flags).toEqual([]);
 
-    const dir = await mkdtemp(join(tmpdir(), 'sukarfleet-audit-undamaged-'));
-    const res = await flushLocalToUnion(join(dir, 'union.jsonl'));
-    expect(res.localLog.malformedLines).toBe(0);
-    expect(res.localLog.malformedBytes).toBe(0);
-    expect(res.localLog.totalBytes).toBeGreaterThan(0);
-    await rm(dir, { recursive: true, force: true });
+    // But an entry that really is missing between the two names still shows.
+    const lines = (await Bun.file(localPath()).text()).trimEnd().split('\n');
+    await Bun.write(localPath(), [lines[0], lines[2], lines[3]].join('\n') + '\n');
+    expect((await check(after)).flags.map((f) => f.kind)).toEqual(['seq-gap']);
   });
 
-  test('merges with entries already present from another machine', async () => {
-    const popKey = await freshKey('alpha');
-    const laptopKey = await freshKey('beta');
-
-    const dir = await mkdtemp(join(tmpdir(), 'sukarfleet-audit-union-'));
-    const unionPath = join(dir, 'audit-log.jsonl');
-    const laptopEntry = await makeEntry('beta', laptopKey, 1, AUDIT_KIND_JOB_EXECUTED, {
-      jobId: 'j1',
-      originMachine: 'alpha',
-    });
-    await Bun.write(unionPath, canonicalJson(laptopEntry) + '\n');
-
-    const popLog = new AuditLog('alpha', popKey);
-    await popLog.append(AUDIT_KIND_JOB_ISSUED, { jobId: 'j1', targetMachine: 'beta' });
-
-    const res = await flushLocalToUnion(unionPath);
-    expect(res.entries.map((e) => e.machine).sort()).toEqual(['alpha', 'beta']);
-
-    await rm(dir, { recursive: true, force: true });
+  test('a line signed by somebody else under this name is a bad signature', async () => {
+    const key = await freshKey('alpha');
+    await writtenLog(key, 1);
+    const stranger = await freshKey('alpha');
+    const forged = await makeEntry('alpha', stranger, 2, 'probe', { i: 2 });
+    await Bun.write(localPath(), (await Bun.file(localPath()).text()) + canonicalJson(forged) + '\n');
+    expect((await check(key)).flags.map((f) => f.kind)).toContain('signature-invalid');
   });
 });
 
-// The two options the daemon's sync-tick cross-check depends on. Without the first it would
-// re-raise every historical fork on every tick (the live fleet carried 33); without the second it
-// would re-verify the whole log every tick forever.
 describe('crossCheckAuditLog: baseline-accepted forks and the verification cache', () => {
   // Builds a real fork (two validly-signed entries claiming one seq) and returns the fingerprint
-  // the way production gets it: from the regenerator, which is what audit-baseline.ts writes.
+  // the way production gets it: from allSeqForks, which is what audit-baseline.ts writes.
   async function forkedPair(): Promise<{ entries: AuditEntry[]; fingerprint: string; key: MachineKey }> {
     const key = await freshKey('alpha');
     const a = await makeEntry('alpha', key, 7, AUDIT_KIND_JOB_ISSUED, { jobId: 'j1', targetMachine: 'beta' });
     const b = await makeEntry('alpha', key, 7, AUDIT_KIND_JOB_ISSUED, { jobId: 'j2', targetMachine: 'beta' });
-    const dir = await mkdtemp(join(tmpdir(), 'sukarfleet-fork-'));
-    const path = join(dir, 'union.jsonl');
-    await Bun.write(path, `${canonicalJson(a)}\n${canonicalJson(b)}\n`);
-    const result = await regenerateUnionLog(path);
-    await rm(dir, { recursive: true, force: true });
-    expect(result.forks).toHaveLength(1);
-    return { entries: [a, b], fingerprint: result.forks[0]!.fingerprint, key };
+    const forks = allSeqForks([a, b]);
+    expect(forks).toHaveLength(1);
+    return { entries: [a, b], fingerprint: forks[0]!.fingerprint, key };
   }
 
   test('a fork is flagged when no baseline is supplied', async () => {
@@ -893,7 +729,7 @@ describe('crossCheckAuditLog', () => {
     expect(leading[0]!.missing).toBe(4);
     expect(seqGapsOf('alpha', [1, 2, 3])).toEqual([]);
     expect(seqGapsOf('alpha', [])).toEqual([]);
-    // Order of arrival says nothing: the union file is merged from several machines' appends.
+    // Order of arrival says nothing.
     expect(seqGapsOf('alpha', [4, 1]).map((g) => [g.fromExclusive, g.toExclusive])).toEqual([[1, 4]]);
   });
 

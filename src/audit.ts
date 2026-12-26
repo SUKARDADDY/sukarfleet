@@ -9,31 +9,18 @@
 //    the seq lock, because a chain cannot tolerate two processes minting n and n+1 and then
 //    appending them in the other order.
 //
-//  - regenerateUnionLog: the canonical regenerator. syncer.ts's postMerge / derive.ts's
-//    postMerge-in-worktree machinery (see both files' `postMerge: string[][]` contract) is
-//    expected to run a small script that calls into this after every merge touching the audit
-//    unionPath file. It sorts+dedups by (machine,seq) and rewrites byte-deterministically, so
-//    two machines that independently appended entries and then git-merged (raw line-union via
-//    `git merge-file --union`, which can leave duplicate/out-of-order lines but never silently
-//    drops one side) converge on identical bytes -- the same byte-identity contract derive.ts
-//    already guarantees for the rest of a repo's union paths.
+//  - crossCheckAuditLog: a pure reader over an entry set that flags per-machine seq gaps, two
+//    different entries under one seq, broken chain links, signature tampering against
+//    caller-supplied trusted public keys, and (for logs that still hold signed-job entries) an
+//    execution nobody issued or an issuance nobody answered.
 //
-//  - flushLocalToUnion: copies this machine's not-yet-flushed local entries into a unionPath
-//    file living inside a synced repo, then regenerates it. Idempotent (regenerateUnionLog
-//    dedups by (machine,seq)), so it is safe to call every sync tick with no separate
-//    "already flushed up to here" cursor to keep consistent.
+//  - checkLocalLog: runs that reader over this machine's own log. node.ts calls it on a loop and
+//    hands the verdict to health.ts.
 //
-//  - crossCheckAuditLog: a pure reader over an assembled entry set (local + every peer's synced
-//    entries) that flags: (a) an execution/expiry entry claiming a job whose issuer never
-//    recorded issuing it (a lying/compromised target), (b) an issuance with no matching
-//    execution/expiry entry once its TTL has passed ("silence"), (c) per-machine seq gaps, and
-//    (d) signature tampering against caller-supplied trusted public keys. Both directions of
-//    (a)/(b) are covered, matching the plan's "bidirectional issuance<->execution cross-check".
+// Each machine keeps its own log. Nothing here copies entries to another machine.
 //
 // File format: JSONL -- one canonicalJson(AuditEntry) per line, trailing newline on every line
-// including the last. JSONL (not a JSON array) is what lets git's line-based union merge
-// concatenate two machines' appends without a conflict on the common case; regenerateUnionLog
-// is what turns whatever raw soup that produces back into a canonical file.
+// including the last.
 
 import { join } from 'node:path';
 import { open, rm, stat } from 'node:fs/promises';
@@ -56,8 +43,8 @@ export const AUDIT_KIND_WITNESS_CONFIRM = 'witness-confirm';
 
 // SSH admin lane (p3-ssh-admin). Split across the two machines on purpose: the origin appends
 // admin-run-requested before dialling and admin-run-completed after, the target appends its own
-// admin-run-completed, so a leg that never happened shows up in the synced union file as an
-// unmatched entry rather than as silence.
+// admin-run-completed, so reading both logs shows a leg that never happened as an unmatched entry
+// rather than as silence.
 export const AUDIT_KIND_ADMIN_RUN_REQUESTED = 'admin-run-requested';
 export const AUDIT_KIND_ADMIN_RUN_COMPLETED = 'admin-run-completed';
 export const AUDIT_KIND_ADMIN_RUN_REFUSED = 'admin-run-refused';
@@ -66,13 +53,6 @@ export const AUDIT_KIND_CREDENTIAL_SET = 'credential-set';
 export const AUDIT_KIND_CREDENTIAL_REMOVED = 'credential-removed';
 export const AUDIT_KIND_CREDENTIAL_STALE = 'credential-stale';
 
-// Sync lane self-repairs (syncer.ts). Recorded because a repair the daemon makes on its own, with
-// nobody watching, should leave a trail nobody can quietly rewrite -- and it is the one place an
-// operator can see that something broke and fixed itself, since these raise no fault on purpose.
-export const AUDIT_KIND_SYNC_LOCK_REPAIRED = 'sync-lock-repaired';
-export const AUDIT_KIND_SYNC_OWN_BRANCH_MERGED = 'sync-own-branch-merged';
-export const AUDIT_KIND_SYNC_UNPORTABLE_UNTRACKED = 'sync-unportable-untracked';
-
 // admin-* detail contract, binding on every producer:
 //   admin-run-requested: { runId, targetMachine, argv: string[], reason, requestedBy, timeoutSec }
 //   admin-run-completed: { runId, originMachine|targetMachine, argv, exitCode, durationMs,
@@ -80,18 +60,14 @@ export const AUDIT_KIND_SYNC_UNPORTABLE_UNTRACKED = 'sync-unportable-untracked';
 //   admin-run-refused:   { runId, targetMachine, argv, reason, refusal: AdminRefusalReason }
 //   pair-accepted:       { peerMachine, sshKeyFingerprint, mode }
 //   credential-*:        { user } -- and nothing else
-//   sync-lock-repaired:  { repo, lock, reason, sizeBytes, lastWriteMs, action, quarantinedTo? }
-//                        -- the lock's path and size, never its content
-//   sync-own-branch-merged: { repo, branch, originTip, localTipBefore, localTipAfter, conflicts }
-//   sync-unportable-untracked: { repo, count, paths } -- paths capped at 50; names, never content
 //
 // Two content rules, and this file is the last place they can be enforced by convention before
-// the entries are signed and git-synced to every machine:
+// the entries are signed and can no longer be changed:
 //   1. Record the FULL argv. A truncated argv makes the log unusable as forensics, and argv is
 //      not secret -- the credential broker never puts a password in one.
-//   2. NEVER record stdout/stderr CONTENT, only byte counts. The union file is replicated to
-//      every machine and pushed to GitHub; command output is exactly the sink a captured secret
-//      would leak through. Likewise never record a password, its hash, or its length.
+//   2. NEVER record stdout/stderr CONTENT, only byte counts. Entries are readable over MCP and
+//      through `audit tail`, and people copy logs around; command output is exactly the sink a
+//      captured secret would leak through. Likewise never record a password, its hash, or its length.
 
 // job-issued detail convention (origin side): { jobId: string, targetMachine: string, ttlSec?: number }
 // job-executed / job-expired detail convention (target/receipt side): { jobId: string, originMachine: string }
@@ -175,9 +151,7 @@ async function withSeqLock<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
-// C-locale/codepoint order, never locale-dependent -- this is the sort that feeds the
-// regenerator's output bytes. Duplicated locally rather than imported: syncer.ts and derive.ts
-// each keep their own copy of this exact helper too (util.ts intentionally keeps it private).
+// C-locale/codepoint order, never locale-dependent.
 function codepointCompare(a: string, b: string): number {
   const ai = Array.from(a);
   const bi = Array.from(b);
@@ -286,10 +260,9 @@ export class AuditLog {
 
   // Re-reads the counter on EVERY mint. Caching it in memory was a lost update: the daemon kept a
   // stale value while the forced-command process advanced the file, then re-minted a seq that was
-  // already taken. The two entries reached the union file sharing one (machine, seq) --
-  // indistinguishable from a stolen key signing a second entry, which is precisely the condition
-  // regenerateUnionLog exists to alarm on. 33 such pairs accumulated on the live fleet before
-  // anyone read the journal.
+  // already taken. The two entries then shared one (machine, seq) -- indistinguishable from a
+  // stolen key signing a second entry, which is precisely the condition crossCheckAuditLog exists
+  // to alarm on. 33 such pairs accumulated on the live fleet before anyone read the journal.
   //
   // The CALLER holds the seq lock. withSeqLock is an O_EXCL lock file, so taking it again in here
   // would deadlock against append's own hold, not nest.
@@ -348,9 +321,14 @@ export class AuditLog {
   // Every entry this machine has locally appended, in seq order (a single machine's own log is
   // append-only in seq order already, so no re-sort is needed here).
   async readAll(): Promise<AuditEntry[]> {
-    const { entries } = await readJsonlFile(localLogPath());
-    return entries;
+    return (await readLocalLog()).entries;
   }
+}
+
+// This machine's log as it is on disk: the entries, and what was found that is not an entry.
+export async function readLocalLog(): Promise<{ entries: AuditEntry[]; damage: LogDamage }> {
+  const { entries, damage } = await readJsonlFile(localLogPath());
+  return { entries, damage };
 }
 
 function forkBaselinePath(): string {
@@ -360,7 +338,7 @@ function forkBaselinePath(): string {
 // Identifies the SET of distinct lines under one (machine, seq). Accepting a fork accepts
 // exactly the variants present when the baseline was taken: if a THIRD line later joins that
 // key, the fingerprint changes and it alarms again. Keyed by content, not by position, so it
-// survives regeneration and says nothing about line order.
+// says nothing about line order.
 function forkFingerprint(key: string, variantBytes: string[]): string {
   const h = createHash('sha256');
   h.update(key);
@@ -371,9 +349,7 @@ function forkFingerprint(key: string, variantBytes: string[]): string {
   return h.digest('hex');
 }
 
-// Forks this machine has been told are known-benign. MACHINE-LOCAL on purpose, never a synced
-// path: an attacker who can write the shared repo can plant forked lines, and must not also be
-// able to ship the file that declares them acceptable.
+// Forks this machine has been told are known-benign.
 export async function loadForkBaseline(): Promise<Set<string>> {
   const file = Bun.file(forkBaselinePath());
   if (!(await file.exists())) return new Set();
@@ -410,9 +386,7 @@ export function gapFingerprint(machine: string, fromExclusive: number, toExclusi
   return h.digest('hex');
 }
 
-// Gaps this machine has been told are known-lost. MACHINE-LOCAL, never synced, for the same
-// reason the fork baseline is not: an attacker who can write the shared repo must not also be
-// able to ship the file that declares the entries they removed acceptable.
+// Gaps this machine has been told are known-lost.
 //
 // Nothing writes this automatically, and nothing should. A gap means signed entries are missing,
 // which is exactly what a machine quietly deleting its own history looks like; the only thing
@@ -494,148 +468,26 @@ export function allSeqGaps(entries: readonly AuditEntry[]): GapRecord[] {
   return machines.flatMap((m) => seqGapsOf(m, byMachine.get(m)!));
 }
 
-export interface RegenerateResult {
-  entries: AuditEntry[]; // final canonical entries, sorted by (machine, seq)
-  changed: boolean; // whether the on-disk bytes were rewritten
-  droppedDuplicates: number; // (machine,seq) keys that had more than one line
-  droppedMalformed: number; // lines that were not valid JSON or not AuditEntry-shaped
-  // (machine,seq) keys where the duplicate lines were NOT byte-identical -- i.e. two distinct
-  // signed entries claim the same seq (a forked/compromised key, since an honest appender only
-  // ever mints a given seq once, together with the entry). A "duplicate" with no fork is just the
-  // same line appearing twice (e.g. from a repeated flushLocalToUnion); a fork is a real conflict.
-  // The tie-break (keep lexicographically smallest canonicalJson bytes) still applies so the
-  // regenerator stays a pure, byte-deterministic function of the line *set*, but a fork is
-  // surfaced here (and via a `seq-fork` crossCheckAuditLog flag) rather than silently resolved.
-  conflictingForks: number;
-  // Every fork found, with the fingerprint the baseline matches on. Callers that want to accept
-  // the current state (audit-baseline.ts) write exactly these.
-  forks: ForkRecord[];
-  // Forks NOT in this machine's baseline -- the count that actually warns.
-  unacceptedForks: number;
-}
-
 export interface ForkRecord {
   key: string; // "<machine> <seq>"
   fingerprint: string;
 }
 
-// The canonical regenerator (house pattern #10-equivalent for the audit unionPath, mirroring
-// derive.ts's byte-identity contract): reads whatever raw JSONL is currently at `path`
-// (typically the result of git's line-union merge across two or more machines' appends, which
-// can contain duplicate and out-of-order lines but never drops a line outright), and rewrites it
-// as one line per distinct (machine,seq), sorted by machine (codepoint) then seq (numeric).
-//
-// Duplicate (machine,seq) keys are deduped by keeping the lexicographically smallest
-// canonicalJson encoding. Honest appenders never produce two different entries for the same
-// (machine,seq) -- seq is minted once, at mint time, together with the entry -- so in practice a
-// "duplicate" is always byte-identical and this tie-break never fires. It exists so the function
-// stays a pure function of the *set* of lines present (not of the order two machines happened to
-// merge them in): two independent appenders that end up with the same raw line set, in whatever
-// order, always regenerate to identical bytes, which is the acceptance bar for this file.
-export async function regenerateUnionLog(path: string): Promise<RegenerateResult> {
-  const { raw, entries: parsed, malformed } = await readJsonlFile(path);
-
-  const groups = new Map<string, Array<{ entry: AuditEntry; bytes: string }>>();
-  for (const entry of parsed) {
-    const key = `${entry.machine} ${entry.seq}`;
-    const bytes = canonicalJson(entry);
-    const list = groups.get(key);
-    if (list) list.push({ entry, bytes });
-    else groups.set(key, [{ entry, bytes }]);
+// Every (machine, seq) in an entry set that holds two or more entries whose bytes differ, with the
+// fingerprint the baseline matches on. A line that simply appears twice is not a fork: an honest
+// appender mints a seq once, together with its entry, so only DIFFERENT entries under one seq are a
+// conflict. What the accept tool writes a baseline from.
+export function allSeqForks(entries: readonly AuditEntry[]): ForkRecord[] {
+  const variants = new Map<string, Set<string>>();
+  for (const e of entries) {
+    const key = `${e.machine} ${e.seq}`;
+    const set = variants.get(key);
+    if (set) set.add(canonicalJson(e));
+    else variants.set(key, new Set([canonicalJson(e)]));
   }
-
-  // Dedupe only BYTE-IDENTICAL lines. Two different entries sharing a (machine, seq) key are a
-  // FORK, not a duplicate: keeping one and silently dropping the other let anyone with write
-  // access to the shared repo evict a genuine signed entry by appending a line with the same key
-  // and lexicographically smaller bytes (an unsigned entry with sigB64:"" sorts below almost
-  // anything, and isAuditEntryShape accepts an empty signature). Preserving every distinct line
-  // keeps the evidence in the file, where crossCheckAuditLog's seq-fork detection can flag it --
-  // erasing one side made the tamper invisible in the very artifact meant to record it.
-  const kept: { entry: AuditEntry; bytes: string }[] = [];
-  let duplicates = 0;
-  const forks: ForkRecord[] = [];
-  for (const [key, list] of groups) {
-    const distinct = new Map<string, { entry: AuditEntry; bytes: string }>();
-    for (const x of list) if (!distinct.has(x.bytes)) distinct.set(x.bytes, x);
-    duplicates += list.length - distinct.size;
-    if (distinct.size > 1) forks.push({ key, fingerprint: forkFingerprint(key, [...distinct.keys()]) });
-    for (const x of distinct.values()) kept.push(x);
-  }
-  const conflictingForks = forks.length;
-
-  const sorted = kept.sort((a, b) => {
-    const mc = codepointCompare(a.entry.machine, b.entry.machine);
-    if (mc !== 0) return mc;
-    if (a.entry.seq !== b.entry.seq) return a.entry.seq - b.entry.seq;
-    // Deterministic order among the retained sides of a fork, so every machine regenerates
-    // byte-identical output (the union file's whole convergence property).
-    return codepointCompare(a.bytes, b.bytes);
-  });
-
-  const finalContent = sorted.length > 0 ? sorted.map((s) => s.bytes).join('\n') + '\n' : '';
-  const changed = finalContent !== raw;
-  if (changed) await atomicWrite(path, finalContent);
-
-  if (malformed > 0) {
-    log('warn', 'audit: regenerator dropped malformed line(s)', { path, malformed });
-  }
-  // Only forks this machine has NOT accepted are worth waking someone for. A permanently-firing
-  // alarm is a disabled alarm: the live fleet carried 33 benign forks (a since-fixed seq-minting
-  // race, see nextSeq) and they drowned the signal that a genuinely forked key would raise.
-  const accepted = await loadForkBaseline();
-  const unacceptedForks = forks.filter((f) => !accepted.has(f.fingerprint));
-  if (unacceptedForks.length > 0) {
-    log('warn', 'audit: regenerator found conflicting same-(machine,seq) entries (possible key compromise/fork)', {
-      path,
-      conflictingForks: unacceptedForks.length,
-      acceptedForks: conflictingForks - unacceptedForks.length,
-      keys: unacceptedForks.map((f) => f.key).slice(0, 10),
-    });
-  }
-
-  return {
-    entries: sorted.map((s) => s.entry),
-    changed,
-    droppedDuplicates: duplicates,
-    droppedMalformed: malformed,
-    conflictingForks,
-    forks,
-    unacceptedForks: unacceptedForks.length,
-  };
-}
-
-// Copies every entry from this machine's local append-only log into the unionPath file at
-// `unionPath` (created if absent), then regenerates it canonically. Safe to call every sync
-// tick: regenerateUnionLog's dedup-by-(machine,seq) makes re-appending already-present entries a
-// no-op, so no separate "flushed up to seq N" cursor is needed. Call this before syncer.ts's
-// autoCommit step so the union file's update rides the same commit as everything else that
-// cycle (wiring left to node.ts, which owns the sync-loop/postMerge argv).
-export interface FlushResult extends RegenerateResult {
-  // What the LOCAL log looked like on the way past. Reported, never acted on: this function's job
-  // is to copy entries into the union file, and a local log that is partly unreadable still has
-  // every readable entry copied. The caller decides what to say about the rest.
-  localLog: LogDamage;
-}
-
-export async function flushLocalToUnion(unionPath: string): Promise<FlushResult> {
-  const local = await readJsonlFile(localLogPath());
-  if (local.damage.malformedLines > 0) {
-    // Loud, every flush, and never repaired here. Before this line the count was computed and
-    // thrown away on this path (only regenerateUnionLog logged its own), so a local log could lose
-    // most of its bytes to an unclean shutdown and the daemon would say nothing at all, on that
-    // read or any read after it.
-    log('error', 'audit: local log contains unreadable bytes -- entries may have been lost', {
-      path: localLogPath(),
-      ...local.damage,
-    });
-  }
-  if (local.entries.length > 0) {
-    const lines = local.entries.map((e) => canonicalJson(e)).join('\n');
-    const existing = await Bun.file(unionPath).exists() ? await Bun.file(unionPath).text() : '';
-    const sep = existing.length > 0 && !existing.endsWith('\n') ? '\n' : '';
-    await atomicWrite(unionPath, existing + sep + lines + '\n');
-  }
-  return { ...(await regenerateUnionLog(unionPath)), localLog: local.damage };
+  return [...variants]
+    .filter(([, set]) => set.size > 1)
+    .map(([key, set]) => ({ key, fingerprint: forkFingerprint(key, [...set]) }));
 }
 
 export type CrossCheckFlagKind =
@@ -677,10 +529,9 @@ export interface CrossCheckOptions {
   defaultTtlSec?: number;
   // Fork fingerprints this machine has already been told are benign -- loadForkBaseline(). Without
   // this, the reader re-raises every historical fork on every pass: the live fleet carried 33 from
-  // a since-fixed seq-minting race (see nextSeq), and an alarm that always fires is an alarm
-  // nobody reads. Matched exactly the way regenerateUnionLog matches them, so "accepted" means the
-  // same thing on both paths -- and a fork that gains a THIRD variant changes fingerprint and
-  // alarms again, which is the property that makes accepting one safe.
+  // a since-fixed seq-minting race (see nextSeqLocked), and an alarm that always fires is an alarm
+  // nobody reads. A fork that gains a THIRD variant changes fingerprint and alarms again, which is
+  // the property that makes accepting one safe.
   acceptedForkFingerprints?: ReadonlySet<string>;
   // Gap fingerprints this machine has been told are known-lost -- loadGapBaseline(). Same shape
   // and same reasoning as acceptedForkFingerprints: a gap cannot be repaired (the missing entries
@@ -700,9 +551,8 @@ function entryDigest(canonicalBytes: string): string {
   return createHash('sha256').update(canonicalBytes).digest('hex');
 }
 
-// Bidirectional issuance<->execution cross-check reader over an already-assembled entry set
-// (the caller merges local + every peer's synced entries first -- audit.ts has no opinion on
-// where entries came from). Never throws: signature checks reuse trust.ts's never-throw
+// Bidirectional issuance<->execution cross-check reader over an already-assembled entry set (this
+// function has no opinion on where entries came from). Never throws: signature checks reuse trust.ts's never-throw
 // verifyAuditEntry, and every other check here is pure data inspection. Flags:
 //   (a) execution-unissued -- a job-executed/job-expired entry claims an origin machine that
 //       never recorded a matching, TRUSTED job-issued entry for that jobId (a lying/compromised
@@ -736,9 +586,8 @@ function entryDigest(canonicalBytes: string): string {
 //       another the same key signed at the same seq leaves the seq run contiguous and every
 //       signature valid, but orphans the link the next entry carries. Read over verified entries
 //       only, so a forged line cannot move a machine's genesis or stand in as anyone's parent.
-//       Reordering is not on this list and never was: regenerateUnionLog sorts every entry by
-//       (machine, seq, bytes) before any of this runs, so line order in the file carries no
-//       information to attack. What it does NOT catch is TRAILING truncation -- lopping the newest
+//       Reordering is not on this list: every pass here works by seq, so line order in the file
+//       carries no information to attack. What it does NOT catch is TRAILING truncation -- lopping the newest
 //       entries off a machine's run moves the observable end of the chain and leaves the remainder
 //       internally consistent. Nothing in a pure reader over one entry set can see that (see (c));
 //       do not read a chained log as tamper-evident for its tail.
@@ -763,7 +612,7 @@ export async function crossCheckAuditLog(entries: AuditEntry[], opts: CrossCheck
   // than trustedForMatching, which deliberately keeps tampered entries in for the (a)/(b) passes.
   // The chain pass (g) below uses this one instead, because a link is a claim about history and an
   // unverified entry has no standing to make one. Letting one in was a denial-of-forensics hole:
-  // anyone with write access to the synced union file could append an UNSIGNED line at seq 0
+  // anyone with write access to the file could append an UNSIGNED line at seq 0
   // carrying prev:'genesis', which lowered the whole machine's genesis to 0 and turned every
   // legitimate pre-chain entry above it into a chain-broken flag. One injected line, six alarms,
   // and the one true finding -- the invalid signature -- buried under them.
@@ -832,8 +681,7 @@ export async function crossCheckAuditLog(entries: AuditEntry[], opts: CrossCheck
     // (g) hash chain, from this machine's genesis forward.
     //
     // The genesis is read out of the log itself -- the lowest seq this machine signed a `prev`
-    // into -- so no machine-local state file is needed and every other machine reaches the same
-    // verdict from the same bytes. Everything below it predates the chain and is left alone: those
+    // into -- so no separate state file is needed. Everything below it predates the chain and is left alone: those
     // entries are signed and can never be rewritten to add a link.
     //
     // Over VERIFIED entries only, both for the genesis and for the links. An entry that failed
@@ -971,4 +819,42 @@ export async function crossCheckAuditLog(entries: AuditEntry[], opts: CrossCheck
   }
 
   return { flags };
+}
+
+export interface LocalLogCheck {
+  entries: number;
+  damage: LogDamage;
+  flags: CrossCheckFlag[];
+}
+
+// Checks this machine's own log against its own key. Reads only: it never rewrites, quarantines or
+// drops a line, because a tampered log that is loudly flagged is worth more than a quietly repaired
+// one.
+//
+// Only entries under this machine's current name are judged. A machine that was renamed still holds
+// the entries it signed under the old name, with a key it no longer has, and nothing can vouch for
+// those any more. They do still count as present: the sequence runs on across a rename, so the
+// entries before the first one under the new name are not missing.
+export async function checkLocalLog(
+  machine: string,
+  publicKeyJwk: JsonWebKey,
+  opts: { nowMs: number; verifiedDigests?: Set<string> },
+): Promise<LocalLogCheck> {
+  const { entries, damage } = await readLocalLog();
+  const own = entries.filter((e) => e.machine === machine);
+  const report = await crossCheckAuditLog(own, {
+    nowMs: opts.nowMs,
+    publicKeyJwkByMachine: { [machine]: publicKeyJwk },
+    acceptedForkFingerprints: await loadForkBaseline(),
+    acceptedGapFingerprints: await loadGapBaseline(),
+    verifiedDigests: opts.verifiedDigests,
+  });
+  const otherSeqs = new Set(entries.filter((e) => e.machine !== machine).map((e) => e.seq));
+  const flags = report.flags.filter((f) => !(f.seqRange && isFilled(f.seqRange, otherSeqs)));
+  return { entries: entries.length, damage, flags };
+}
+
+function isFilled(range: { fromExclusive: number; toExclusive: number }, seqs: ReadonlySet<number>): boolean {
+  for (let s = range.fromExclusive + 1; s < range.toExclusive; s++) if (!seqs.has(s)) return false;
+  return true;
 }

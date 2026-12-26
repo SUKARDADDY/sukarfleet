@@ -309,7 +309,7 @@ async function makeNode(machine: string, role: 'anchor' | 'roamer', meshIp: stri
     auditAppend: (kind, detail) => appendAs(ctx, kind, detail),
     peerView: (name): PeerView | null =>
       cfg.peers.some((p) => p.name === name)
-        ? { name, lastSeenMs: nowMs(), lastEnvelope: null, online: true, syncStale: false }
+        ? { name, lastSeenMs: nowMs(), lastEnvelope: null, online: true }
         : null,
     now: nowMs,
     runner: makeRunner(ctx),
@@ -377,8 +377,7 @@ async function captureResponse(ctx: NodeCtx, req: Request, res: Response): Promi
 
 // Mirrors node.ts's applyPeer step for step: config.json through patchConfig (which validates before
 // it writes), then the in-memory cfg.peers array every other consumer reads at call time, then the
-// two SSH trust files. The one omitted step is syncer.ensureFleetRemotes, which needs adopted git
-// repos this scenario has none of.
+// two SSH trust files.
 async function applyPeer(ctx: NodeCtx, bundle: PairBundle): Promise<void> {
   const merged = await patchConfig((raw) => {
     const peers = Array.isArray(raw.peers) ? [...(raw.peers as unknown[])] : [];
@@ -427,7 +426,6 @@ function uiDeps(ctx: NodeCtx): UiRoutesDeps {
           nodePort: p.nodePort,
           online: true,
           lastSeenMs: nowMs(),
-          syncStale: false,
           paired: p.publicKeyJwk !== null,
           sshHost: p.sshHost ?? null,
           sshFallbackHost: p.sshFallbackHost ?? null,
@@ -583,7 +581,7 @@ describe('pairing, driven through the GUI API', () => {
     expect(pairResult.ok).toBe(true);
     expect(pairResult.peer).toBe(ANCHOR);
 
-    // Live in memory on both sides -- gossip/gitserve/syncer read cfg.peers at call time, so this is
+    // Live in memory on both sides -- every consumer reads cfg.peers at call time, so this is
     // what "no restart needed" means.
     expect(anchor.cfg.peers.map((p) => p.name)).toEqual([ROAMER]);
     expect(roamer.cfg.peers.map((p) => p.name)).toEqual([ANCHOR]);

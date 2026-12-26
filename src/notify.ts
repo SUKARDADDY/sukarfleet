@@ -6,9 +6,9 @@
 // call-site contract the rest of the daemon uses. Never throws: failures are logged as warnings
 // and swallowed so callers can fire-and-forget.
 //
-// That swallowing is deliberate and load-bearing. A notification is cosmetic; a sync is not. There
-// is no platform on which a missing notification daemon, a sandboxed osascript, or an unregistered
-// toast AppUserModelId may be allowed to fail a sync cycle.
+// That swallowing is deliberate and load-bearing. A notification is cosmetic. There is no platform
+// on which a missing notification daemon, a sandboxed osascript, or an unregistered toast
+// AppUserModelId may be allowed to fail the loop that raised it.
 
 import { log, run, TransitionGate } from './util';
 import type { RunResult } from './util';

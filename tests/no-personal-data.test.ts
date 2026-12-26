@@ -9,7 +9,7 @@
 // It has already earned its place: the first run caught a real machine name in eight test files,
 // real mesh addresses in two, a hostname used as a fixture machine name throughout, and -- the one
 // that would have survived any amount of eyeballing -- an absolute path naming the author's mount
-// point inside a source comment in syncer.ts.
+// point inside a source comment.
 
 import { describe, expect, test } from 'bun:test';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';

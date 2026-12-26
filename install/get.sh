@@ -57,8 +57,8 @@ dry()  { printf '[get] [dry-run] %s\n' "$*"; }
 
 # --- 1. never as root ---------------------------------------------------------
 # The install writes to one user's home and one user's systemd session. Run as
-# root it would install a fleet node for root, which is not the machine anybody
-# wants synced, and it would do it from a script fetched over the network.
+# root it would install a fleet node for root, which is not the account anybody
+# wants it under, and it would do it from a script fetched over the network.
 if [ "$(id -u)" = "0" ]; then
   printf '[get] ERROR: %s\n' "do not run this as root -- never sudo curl | sh." >&2
   printf '[get]        %s\n' "Run it as the user whose machine this is. Nothing in this stage needs root," >&2

@@ -33,7 +33,7 @@ import type {
 } from './types';
 import { log } from './util';
 import type { AccessOnly } from './access';
-import type { SyncSetup } from './syncsetup';
+import type { PairSetup } from './pairsetup';
 import { consoleTokenRefusal, type ConsoleTokenCheck } from './uiserve';
 
 export const MCP_LOOPBACK_HOST = '127.0.0.1';
@@ -75,7 +75,7 @@ export interface McpDeps {
   adminRun: (req: AdminRunRequest) => Promise<AdminRunResult>;
   adminStatus: () => Promise<AdminStatusEntry[]>;
   access?: Pick<AccessOnly, 'call'>;
-  syncSetup?: Pick<SyncSetup, 'call'>;
+  pairSetup?: Pick<PairSetup, 'call'>;
   initializeNode?: (args: Record<string, unknown>) => Promise<unknown>;
   // Console token gate, shared with the GUI transport (see uiserve.ts's console token section).
   // Absent means no gate, which is every per-user install: loopback stays the whole boundary.
@@ -163,24 +163,20 @@ interface McpToolDef {
 }
 
 const TOOLS: McpToolDef[] = [
-  { name: 'fleet.node_init', description: 'Initialize a fresh macOS sync node through the macOS installer MCP bootstrap. Refuses existing configuration; unavailable on a running node.',
+  { name: 'fleet.node_init', description: 'Initialize a fresh macOS node through the macOS installer MCP bootstrap. Refuses existing configuration; unavailable on a running node.',
     inputSchema: { type: 'object', properties: { machine: { type: 'string' }, meshIp: { type: 'string' }, reason: { type: 'string' }, easytierCliPath: { type: 'string', description: 'Absolute path of the installed easytier-cli. Default /usr/local/bin/easytier-cli.' }, easytierServiceName: { type: 'string', description: 'launchd label of the running EasyTier service. Default org.sukarfleet.easytier.' } }, required: ['machine', 'meshIp', 'reason'], additionalProperties: false } },
-  { name: 'fleet.sync_status', description: 'Read local native Git sync repositories and clock readiness.',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
   { name: 'fleet.pair_code', description: 'Mint a short-lived native fleet pairing code. Requires agent-origin access; the code is not audited.',
     inputSchema: { type: 'object', properties: { reason: { type: 'string' } }, required: ['reason'], additionalProperties: false } },
   { name: 'fleet.pair_redeem', description: 'Redeem a native fleet pairing code through the existing authenticated pairing protocol.',
     inputSchema: { type: 'object', properties: { code: { type: 'string' }, host: { type: 'string' }, port: { type: 'integer' }, reason: { type: 'string' } }, required: ['code', 'host', 'port', 'reason'], additionalProperties: false } },
-  { name: 'fleet.repo_add', description: 'Adopt an existing local Git checkout for native peer-only sync. Preserves the working tree; never pushes to origin. Takes effect without restarting.',
-    inputSchema: { type: 'object', properties: { name: { type: 'string' }, path: { type: 'string' }, reason: { type: 'string' } }, required: ['name', 'path', 'reason'], additionalProperties: false } },
   {
     name: 'fleet.access_list',
-    description: 'List access-only SSH machines registered on this origin. These machines do not run a node or sync repositories. Reachability is not implied.',
+    description: 'List access-only SSH machines registered on this origin. These machines do not run a node. Reachability is not implied.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
     name: 'fleet.access_register',
-    description: 'Register an access-only SSH machine using an existing private key and pinned known_hosts on this origin. Does not install software or enable sync. Requires the admin lane and agent-origin access. Replacing settings requires replace:true.',
+    description: 'Register an access-only SSH machine using an existing private key and pinned known_hosts on this origin. Does not install software. Requires the admin lane and agent-origin access. Replacing settings requires replace:true.',
     inputSchema: { type: 'object', properties: {
       machine: { type: 'string' }, host: { type: 'string', description: 'Target IPv4 mesh address.' },
       port: { type: 'integer', default: 22 }, user: { type: 'string' },
@@ -287,7 +283,6 @@ function buildPeerTable(deps: McpDeps): unknown[] {
       nodePort: peer.nodePort,
       enrolled: peer.publicKeyJwk !== null,
       online: view?.online ?? false,
-      syncStale: view?.syncStale ?? true,
       lastSeenMs: view?.lastSeenMs ?? null,
     };
   });
@@ -355,9 +350,9 @@ async function callTool(name: string, args: Record<string, unknown>, deps: McpDe
     try { return textResult(await deps.initializeNode(args)); }
     catch (error) { return errorResult(String(error)); }
   }
-  if (['fleet.sync_status', 'fleet.pair_code', 'fleet.pair_redeem', 'fleet.repo_add'].includes(name)) {
-    if (!deps.syncSetup) return errorResult('sync setup is not configured on this server');
-    try { return textResult(await deps.syncSetup.call(name, args)); }
+  if (['fleet.pair_code', 'fleet.pair_redeem'].includes(name)) {
+    if (!deps.pairSetup) return errorResult('pairing is not configured on this server');
+    try { return textResult(await deps.pairSetup.call(name, args)); }
     catch (error) { return errorResult(String(error)); }
   }
   if (['fleet.access_list', 'fleet.access_register', 'fleet.run', 'fleet.screenshot'].includes(name)) {
@@ -367,7 +362,7 @@ async function callTool(name: string, args: Record<string, unknown>, deps: McpDe
   if (name === 'fleet.peers') {
     const accessOnly = (deps.cfg.accessTargets ?? []).filter((t) => !deps.cfg.peers.some((p) => p.name === t.name)).map((t) => ({
       name: t.name, meshIp: t.host, platform: t.platform, origin: deps.cfg.machine,
-      mode: 'access-only', nodeInstalled: false, sync: false,
+      mode: 'access-only', nodeInstalled: false,
     }));
     return textResult({ peers: buildPeerTable(deps), ...(accessOnly.length ? { accessOnly } : {}) });
   }

@@ -48,8 +48,6 @@ export function defaultConfig(machine: string): FleetConfig {
     nodePort: 7710,
     networkName: 'sukarfleet',
     peers: [],
-    repos: [],
-    unionPaths: [],
     easytier: {
       rpcAddr: '127.0.0.1:15888',
       serviceName: 'easytier-fleet.service',
@@ -66,12 +64,10 @@ export function defaultConfig(machine: string): FleetConfig {
     mcpPort: 7719,
     intervals: {
       gossipSec: 20,
-      syncSec: 120,
       watchdogSec: 120,
       transportPollSec: 30,
     },
     thresholds: {
-      syncStaleMin: 30,
       alarmRepeatMin: 30,
       peerOfflineFactor: 3,
       // Half a day. A roamer is shut overnight, carried, and opened again; that whole arc is
@@ -79,9 +75,6 @@ export function defaultConfig(machine: string): FleetConfig {
       peerOfflineAlarmMin: 720,
       clockSkewMaxMs: 5000,
       wedgePolls: 3,
-      // Ten minutes: far longer than any git command the daemon runs holds a lock, short enough
-      // that a lock a crash left behind costs a handful of sync cycles rather than days.
-      staleGitLockMin: 10,
     },
     admin: {
       enabled: false,
@@ -94,7 +87,6 @@ export function defaultConfig(machine: string): FleetConfig {
       knownHostsPath: join(stateDir(), 'known_hosts'),
       authorizedKeysPath: '~/.ssh/authorized_keys',
       secretsDir: join(configDir(), 'secrets'),
-      auditRepo: null,
       // Fail closed for anyone installing this fresh. An existing deployment being migrated keeps
       // its current behaviour explicitly -- see persistLegacyMigration.
       agentOrigin: 'refuse',
@@ -125,16 +117,13 @@ function fail(msg: string): never {
 // ---------------------------------------------------------------------------
 // Legacy `exec` block migration.
 //
-// Two fields that surviving code reads used to live inside the exec block, which no longer exists:
+// A field that surviving code reads used to live inside the exec block, which no longer exists:
 //
-//   exec.auditRepo -> admin.auditRepo   gates the audit union flush. Losing it does not raise; it
-//                                       silently stops the audit log ever reaching the synced
-//                                       union file.
 //   exec.mcpPort   -> mcpPort           the loopback MCP listen port.
 //
 // The block itself is deliberately NOT deleted from the file. Unknown top-level keys pass through
 // untouched by design, an inert block costs nothing, and leaving it means a rollback to the
-// pre-extraction daemon finds its config exactly as it left it. The new locations win when both
+// pre-extraction daemon finds its config exactly as it left it. The new location wins when both
 // are present.
 // ---------------------------------------------------------------------------
 
@@ -142,7 +131,6 @@ let legacyExecWarned = false;
 
 export function migrateLegacyExecBlock(raw: Record<string, unknown>, base: FleetConfig): {
   mcpPort: number;
-  auditRepo: string | null | undefined;
   agentOrigin: 'refuse' | 'allow' | undefined;
   legacyFound: boolean;
 } {
@@ -151,9 +139,6 @@ export function migrateLegacyExecBlock(raw: Record<string, unknown>, base: Fleet
 
   let mcpPort = typeof raw.mcpPort === 'number' ? raw.mcpPort : undefined;
   if (mcpPort === undefined && legacy && typeof legacy.mcpPort === 'number') mcpPort = legacy.mcpPort;
-
-  let auditRepo = rawAdmin && 'auditRepo' in rawAdmin ? (rawAdmin.auditRepo as string | null) : undefined;
-  if (auditRepo === undefined && legacy && 'auditRepo' in legacy) auditRepo = legacy.auditRepo as string | null;
 
   // A config carrying the legacy exec block predates the agent-origin switch, and on that
   // deployment an agent COULD already drive the admin lane. Defaulting it to 'refuse' here would
@@ -173,11 +158,10 @@ export function migrateLegacyExecBlock(raw: Record<string, unknown>, base: Fleet
     legacyExecWarned = true;
     log('info', 'config: legacy exec block present and ignored; its live fields were migrated', {
       migratedMcpPort: mcpPort !== undefined,
-      migratedAuditRepo: auditRepo !== undefined,
     });
   }
 
-  return { mcpPort: mcpPort ?? base.mcpPort, auditRepo, agentOrigin, legacyFound };
+  return { mcpPort: mcpPort ?? base.mcpPort, agentOrigin, legacyFound };
 }
 
 function mergeDefaults(raw: Record<string, unknown>, base: FleetConfig): FleetConfig {
@@ -194,7 +178,6 @@ function mergeDefaults(raw: Record<string, unknown>, base: FleetConfig): FleetCo
   // One level only: `admin` is flat by design (types.ts), so a partial admin object inherits every
   // default it omits and there is no nested object to merge separately.
   const admin = isPlainObject(raw.admin) ? { ...base.admin, ...raw.admin } : base.admin;
-  if (migrated.auditRepo !== undefined) admin.auditRepo = migrated.auditRepo;
   if (migrated.agentOrigin !== undefined) admin.agentOrigin = migrated.agentOrigin;
 
   return {
@@ -265,18 +248,14 @@ export function validateAccessTarget(value: unknown): asserts value is AccessTar
   }
 }
 
-function validateRepo(r: unknown, i: number): void {
-  if (!isPlainObject(r)) fail(`repos[${i}] must be an object`);
-  const repo = r as Record<string, unknown>;
-  if (typeof repo.name !== 'string' || !repo.name) fail(`repos[${i}].name must be a non-empty string`);
-  if (typeof repo.path !== 'string' || !repo.path) fail(`repos[${i}].path must be a non-empty string`);
-  if (repo.peerOnly !== undefined && typeof repo.peerOnly !== 'boolean') fail(`repos[${i}].peerOnly must be boolean`);
-  if (repo.postMerge !== undefined) {
-    const bad =
-      !Array.isArray(repo.postMerge) ||
-      repo.postMerge.some((argv: unknown) => !Array.isArray(argv) || argv.some((a) => typeof a !== 'string'));
-    if (bad) fail(`repos[${i}].postMerge must be an array of string arrays`);
-  }
+// Git sync was removed after 0.2. A config written before that still lists `repos`, `unionPaths` and
+// a few sync settings. They pass through like any other key this build does not know, so going back
+// to 0.2 finds them where it left them. The daemon names the repositories once at startup, because
+// a repository that quietly stops syncing is worse than one that says so.
+export function retiredSyncRepos(cfg: FleetConfig): string[] {
+  const repos = (cfg as unknown as { repos?: unknown }).repos;
+  if (!Array.isArray(repos)) return [];
+  return repos.map((r) => (isPlainObject(r) && typeof r.name === 'string' && r.name ? r.name : '(unnamed)'));
 }
 
 function validate(cfg: FleetConfig): void {
@@ -301,11 +280,6 @@ function validate(cfg: FleetConfig): void {
       if (peer && peer.meshIp !== target.host) fail('access target and peer with the same name must use the same address');
       names.add(target.name);
     }
-  }
-  if (!Array.isArray(cfg.repos)) fail('repos must be an array');
-  cfg.repos.forEach((r, i) => validateRepo(r, i));
-  if (!Array.isArray(cfg.unionPaths) || cfg.unionPaths.some((p) => typeof p !== 'string')) {
-    fail('unionPaths must be an array of strings');
   }
   if (!isPlainObject(cfg.easytier)) fail('easytier must be an object');
   if (typeof cfg.easytier.rpcAddr !== 'string' || !cfg.easytier.rpcAddr) {
@@ -335,7 +309,7 @@ function validate(cfg: FleetConfig): void {
 
   const iv = cfg.intervals as unknown;
   if (!isPlainObject(iv)) fail('intervals must be an object');
-  for (const k of ['gossipSec', 'syncSec', 'watchdogSec', 'transportPollSec'] as const) {
+  for (const k of ['gossipSec', 'watchdogSec', 'transportPollSec'] as const) {
     const val = (iv as Record<string, unknown>)[k];
     if (typeof val !== 'number' || !Number.isFinite(val) || val <= 0) {
       fail(`intervals.${k} must be a positive number`);
@@ -344,7 +318,7 @@ function validate(cfg: FleetConfig): void {
 
   const th = cfg.thresholds as unknown;
   if (!isPlainObject(th)) fail('thresholds must be an object');
-  for (const k of ['syncStaleMin', 'alarmRepeatMin', 'peerOfflineFactor', 'clockSkewMaxMs', 'wedgePolls', 'staleGitLockMin'] as const) {
+  for (const k of ['alarmRepeatMin', 'peerOfflineFactor', 'clockSkewMaxMs', 'wedgePolls'] as const) {
     const val = (th as Record<string, unknown>)[k];
     if (typeof val !== 'number' || !Number.isFinite(val) || val <= 0) {
       fail(`thresholds.${k} must be a positive number`);
@@ -385,9 +359,6 @@ function validateAdmin(raw: unknown): void {
   for (const k of ['keyPath', 'knownHostsPath', 'authorizedKeysPath', 'secretsDir'] as const) {
     const val = admin[k];
     if (typeof val !== 'string' || !val) fail(`admin.${k} must be a non-empty string`);
-  }
-  if (admin.auditRepo !== undefined && admin.auditRepo !== null && typeof admin.auditRepo !== 'string') {
-    fail('admin.auditRepo must be null or a repo name');
   }
   if (admin.agentOrigin !== 'refuse' && admin.agentOrigin !== 'allow') {
     fail(`admin.agentOrigin must be "refuse" or "allow", got ${JSON.stringify(admin.agentOrigin)}`);
@@ -501,22 +472,16 @@ export async function persistLegacyMigration(path?: string): Promise<boolean> {
 
     const rawAdmin = isPlainObject(raw.admin) ? raw.admin : undefined;
     const needsMcpPort = raw.mcpPort === undefined && typeof legacy.mcpPort === 'number';
-    const needsAuditRepo = (!rawAdmin || !('auditRepo' in rawAdmin)) && 'auditRepo' in legacy;
     // A config carrying the legacy exec block predates the agent-origin switch, and on that
     // deployment an agent COULD already drive the lane. Defaulting it to 'refuse' would silently
     // break working automation during a cutover, so the existing behaviour is preserved -- but
     // written into the file explicitly, and logged, rather than left implied.
     const needsAgentOrigin = !rawAdmin || !('agentOrigin' in rawAdmin);
-    if (!needsMcpPort && !needsAuditRepo && !needsAgentOrigin) return false;
+    if (!needsMcpPort && !needsAgentOrigin) return false;
 
     await patchConfig((r) => {
       const l = isPlainObject(r.exec) ? r.exec : {};
       if (needsMcpPort) r.mcpPort = l.mcpPort;
-      if (needsAuditRepo) {
-        const a = isPlainObject(r.admin) ? r.admin : {};
-        a.auditRepo = l.auditRepo;
-        r.admin = a;
-      }
       if (needsAgentOrigin) {
         const a = isPlainObject(r.admin) ? r.admin : {};
         a.agentOrigin = 'allow';
@@ -526,7 +491,6 @@ export async function persistLegacyMigration(path?: string): Promise<boolean> {
 
     log('info', 'config: migrated legacy exec fields into their new locations', {
       mcpPort: needsMcpPort,
-      auditRepo: needsAuditRepo,
       agentOrigin: needsAgentOrigin,
     });
     if (needsAgentOrigin) {

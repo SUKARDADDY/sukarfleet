@@ -146,7 +146,7 @@ describe('tools/list', () => {
     expect(res.status).toBe(200);
     const body = (await res.json()) as { result: { tools: { name: string }[] } };
     const names = body.result.tools.map((t) => t.name).sort();
-    expect(names).toEqual(['fleet.access_list', 'fleet.access_register', 'fleet.admin_run', 'fleet.admin_status', 'fleet.node_init', 'fleet.pair_code', 'fleet.pair_redeem', 'fleet.peers', 'fleet.repo_add', 'fleet.run', 'fleet.screenshot', 'fleet.sync_status', 'fleet.tail']);
+    expect(names).toEqual(['fleet.access_list', 'fleet.access_register', 'fleet.admin_run', 'fleet.admin_status', 'fleet.node_init', 'fleet.pair_code', 'fleet.pair_redeem', 'fleet.peers', 'fleet.run', 'fleet.screenshot', 'fleet.tail']);
   });
 
   test('fleet.admin_run requires machine, argv and reason, and takes nothing else', async () => {
@@ -190,7 +190,7 @@ describe('initialize / notifications', () => {
 describe('fleet.peers', () => {
   test('merges configured peers with live gossip state', async () => {
     const peers: PeerView[] = [
-      { name: 'beta', lastSeenMs: 1000, lastEnvelope: null, online: true, syncStale: false },
+      { name: 'beta', lastSeenMs: 1000, lastEnvelope: null, online: true },
     ];
     const cfgPeers = [peerConfig('beta', '203.0.113.2', { kty: 'EC' }), peerConfig('roamer2', '203.0.113.3')];
     const { deps } = await makeHarness({ peers: cfgPeers }, peers);

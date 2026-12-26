@@ -42,8 +42,7 @@ node belongs to your account and a scheduled task starts it when you log on. It 
 | scheduled task `sukarfleet` | what starts the node |
 
 **Machine-wide** installs a Windows service. The node is answering after a reboot with nobody
-logged in, every account on the machine can operate it, and the repositories it syncs live
-somewhere every account can reach. It writes:
+logged in, and every account on the machine can operate it. It writes:
 
 | Path | What |
 | --- | --- |
@@ -52,7 +51,7 @@ somewhere every account can reach. It writes:
 | `C:\Program Files\sukarfleet\sukarfleet-node.exe` | WinSW, fetched against its pin, plus its `.xml` |
 | `C:\Program Files\sukarfleet\sukarfleet-tray.exe` | the tray console |
 | `C:\ProgramData\sukarfleet\node` | config, machine key, secrets, state, logs, console token |
-| `C:\AI_Agent` | the shared root, where synced repositories live |
+| `C:\AI_Agent` | the shared root, a folder every account can write in; the node keeps nothing there |
 | service `sukarfleet-node` | what starts the node, automatically, at boot |
 | `HKLM\...\Run\sukarfleet-tray` | starts the tray for whoever signs in |
 | `C:\ProgramData\Git\config` | one `safe.directory` line for the shared root |
@@ -173,17 +172,13 @@ A per-user install writes no token and asks for none. Nothing changes for it.
 ### The shared root
 
 `C:\AI_Agent` by default. It is owned by Administrators, and the service account and every local
-account can write in it. That combination is what lets the daemon commit a file you created by
-hand, and lets you edit a file the daemon checked out.
-
-The daemon syncs repositories. It does not clone them. Clone what you want synced into the
-shared root, then add it in the console.
+account can write in it. Versions up to 0.2 kept synced git repositories there. The node does not use
+it any more. The installer still creates it, and an uninstall leaves it.
 
 ### Adopting an existing node
 
 One identity per PC. If this machine already runs a per-user node, a machine-wide install is
-refused unless you adopt it, because a fleet that sees this machine twice has two halves
-fighting over the same repositories.
+refused unless you adopt it, because the fleet would see this machine twice.
 
 Adoption exports the scheduled task to `C:\ProgramData\sukarfleet\node\adopted-task-sukarfleet.xml`
 (that export is the way back), unregisters the task, then copies the machine key, the config,
@@ -202,21 +197,9 @@ It also removes that user's own tray launchers, the `HKCU\...\Run\sukarfleet-tra
 that tray cannot operate a machine-wide node. The `HKLM` Run value starts the right one. The
 per-user tray binary stays where it is.
 
-Most repositories the old node was syncing are renamed into the shared root -- a single
-`Directory.Move`, which is atomic and keeps links as links. (`robocopy /MOVE` was tried first and
-is not what runs: it deleted files out of the source as it copied them and then refused the tree's
-symlinks, leaving one repository split across both paths.) Their ACLs are reset so they inherit
-the shared root's access, with any symlink or junction inside skipped rather than followed out of
-the tree, and a directory junction is left where each repository used to be, so that account's
-shell, editor and scripts still find it at the old path. One kind stays put: a
-repository inside a dot-directory of the profile, such as an agent's memory store or a dotfile
-source tree. That directory belongs to the tool that made it, and the tool looks for it there
-and nowhere else, so instead of moving it the installer grants the service account Modify on it
-(inheritance untouched, owner unchanged) and marks that exact path safe in both the service and
-the system git config, so the daemon and the person at the keyboard can each run git there. The
-installer prints one line per repository saying which happened and why. A repository with
-uncommitted changes stops the whole thing before anything is moved or stopped, either way, and
-the installer says which one.
+Your repositories stay where they are. Up to 0.2 the node synced git repositories and adoption moved
+them into the shared root; nothing syncs them now, so nothing moves them. A `repos` list in the old
+config is carried over and does nothing.
 
 Everything read out of the old profile is copied with `robocopy /B`. A per-user config directory
 is readable by its owner alone, and an administrator reading it without backup mode is refused
@@ -225,23 +208,6 @@ on every file while Windows reports the refusal as "not found".
 The DPAPI-sealed copy of the machine key is deliberately not copied. It is sealed to the account
 that sealed it, and the service runs as a different account, so copying it would produce a file
 that looks like a working credential and is not.
-
-Three things change for a repository that is kept in place, and they are worth knowing before you
-adopt rather than after:
-
-- **Its `postMerge` hook now runs as the service account.** That hook is the argv in your own
-  config, not a git hook (git hooks are off for the service: its `GIT_CONFIG_GLOBAL` points
-  `core.hooksPath` at an empty directory, and `GIT_CONFIG_COUNT` pins it again above any
-  repository's own config). The service account has no profile, no `HOME` and no
-  interactive session, so a hook written for a person -- `chezmoi apply` is the obvious one --
-  fails. The failure is logged and nothing else happens to it: the repository still fetches and
-  still merges.
-- **Every directory between the profile root and the repository gets a traverse-only entry** for
-  the service account, because a profile admits its owner, SYSTEM and Administrators and nobody
-  else. It opens the path and nothing in it, and the uninstaller leaves it.
-- **The node's auto-commit needs a clock this machine has vetted**, as it did before: the commits
-  it writes are stamped with the time this machine believes, and the elevated stage runs
-  `w32tm /resync` for exactly that reason.
 
 ### Watching it
 
@@ -256,11 +222,10 @@ was given (the secret's file path, never the secret) and the exit code it return
 
 A machine-wide install refused before anything is written, whether for an answer that fails the
 checks in "How the answers reach the scripts", a missing mesh address, a missing git or a git older than 2.31 (the service pins its git settings with `GIT_CONFIG_COUNT`),
-a per-user node nobody asked to adopt, an adopted config whose `admin.keyPath` names a key that
-cannot be read, or an adoption whose repositories have uncommitted work in them, ends Setup with exit code 7 and nothing at all was installed. The
+a per-user node nobody asked to adopt, or an adopted config whose `admin.keyPath` names a key that
+cannot be read, ends Setup with exit code 7 and nothing at all was installed. The
 `/LOG` file and the message box both carry the refusal from its `ERROR:` line to the end of what
-the script printed, so a refusal that lists what it found -- the file paths in a repository with
-uncommitted work, for one -- arrives with its reason at the top rather than cut off above it.
+the script printed.
 
 Exit code 7 belongs to the machine-wide scope alone. A per-user install has no preflight: it
 refuses from inside the install itself, which Setup does not read an exit code from, so Setup
@@ -281,12 +246,12 @@ value. It deliberately leaves three things and says so on the way out:
 
 - `C:\ProgramData\sukarfleet\node`, which holds this machine's fleet identity, its config, its
   state, its audit log and its console token. A later install adopts all of it.
-- the shared root, which holds every repository the node was syncing.
+- the shared root, with whatever the accounts on this machine keep in it.
 - the `easytier-fleet` service, which other machines may be routing through.
 
 A per-user uninstall stops and unregisters the `sukarfleet` scheduled task, stops the tray and
 removes its autostart value, then removes the installed source tree. It leaves the config, the
-machine key, the SSH key and every synced repository, and prints where they are.
+machine key, the SSH key and every repository on the machine, and prints where they are.
 
 Whichever scope you removed, do one thing elsewhere: drop this machine from the other machines'
 `peers[]`, or they keep calling a number that no longer answers.
@@ -378,7 +343,7 @@ bounce the node; the machine-wide one restarts the service as part of re-registe
 ## The console
 
 The console is a tray icon, the same one a Linux machine gets. Left click opens the window, right
-click opens the menu, and the menu is the readout: faults, peers, repos, and the state of the node
+click opens the menu, and the menu is the readout: faults, peers, and the state of the node
 itself. Setup and pairing happen in the window, so nothing here needs a terminal.
 
 Per-user, it goes in `%LOCALAPPDATA%\Programs\sukarfleet`, gets a Start menu entry called
@@ -409,22 +374,10 @@ service's real output is in `C:\ProgramData\sukarfleet\node\logs`.
 
 ## What it deliberately leaves undone
 
-The config lands with `repos: []` and `peers: []`.
+The config lands with `peers: []`.
 
 Peers arrive through GUI pairing, which exchanges the mesh key, the SSH key and the SSH host
 keys in both directions. There is nothing to paste by hand.
-
-Repos are empty because a repo path is machine-local and a wrong one here syncs the wrong tree.
-Clone what you want synced, then add it in the GUI, or, in the per-user scope, pass
-`-Repo name=C:\path\to\repo` and the installer will set the Windows-hostile git defaults for
-you: `core.autocrlf false`, `core.longpaths true`, `core.filemode false`, `core.symlinks true`.
-The daemon syncs repositories. It does not clone them.
-
-One thing to check before you sync a repo that Linux machines also write to. If it tracks
-symlinks and Developer Mode is off, git checks them out as text files holding the target path.
-Status stays clean, so you will not notice, right up until something rewrites one and every
-machine in the fleet gets a real file where a symlink used to be. The installer counts the
-symlinks in any repo you pass and says so.
 
 ## What this machine will not be able to do
 
@@ -432,15 +385,14 @@ Pairing refuses, so a Windows machine cannot join a fleet today without a change
 The bundle a machine sends when it redeems a pairing code must carry at least one SSH host key;
 Windows ships the OpenSSH client and not the server, so there are none to carry, and the daemon
 looks for them in `/etc/ssh` on every platform anyway. Everything past that point does work: with
-host keys present, a Windows node and a Linux node paired and synced a repository in both
-directions on 2026-09-06. The second thing the bundle rejects is the SSH user name, which must
+host keys present, a Windows node and a Linux node paired on 2026-09-06. The second thing the bundle rejects is the SSH user name, which must
 match `^[a-z_][a-z0-9_-]*$`; both installers fold the Windows account name into that shape.
 
 The admin lane cannot elevate on Windows. Its design is to pipe one password line to a tool
 that reads stdin, and Windows has no such tool. UAC is a different mechanism with a different
 threat model, and pretending otherwise would produce the kind of confidently wrong answer this
 project refuses to give. Both installers write `admin.enabled: false` and leave it there.
-Sync, gossip, pairing, the GUI and MCP are unaffected. Drive admin from a Linux machine.
+Gossip, pairing, the GUI and MCP are unaffected. Drive admin from a Linux machine.
 
 NTFS carries ACLs rather than POSIX mode bits, so the daemon's store-privacy probe reports
 that mode is not enforced and the credential store refuses to hold a password. That is the
@@ -453,8 +405,8 @@ honest answer, and it follows from the paragraph above anyway.
 In this order, because each step needs the one before it.
 
 1. Ping the mesh address of a machine already in the fleet. No mesh, no pairing.
-2. Open the console, from the tray icon or at `http://127.0.0.1:7710/ui/`, and add the repos you
-   want synced. Machine-wide, the console asks for the token first.
+2. Open the console, from the tray icon or at `http://127.0.0.1:7710/ui/`. Machine-wide, the console
+   asks for the token first.
 3. Pair. Click Pair on a machine already in the fleet and type its code in here. **This
    refuses on Windows today** with "This machine has no usable SSH identity yet": a pairing
    bundle has to carry an SSH host key, and a machine with no SSH server has none.
@@ -506,7 +458,6 @@ cd <checkout> ; & "$env:USERPROFILE\.bun\bin\bun.exe" run src\node.ts
 -MeshIp <a.b.c.d>       this machine's mesh address
 -PeerUri <uri>          repeatable; a machine already in the fleet
 -MeshSecretFile <path>  a file holding the secret, instead of typing it
--Repo name=<path>       a cloned repo to sync; repeatable
 -Source <dir-or-zip>    where the sukarfleet source is; defaults to this checkout
 -SkipMesh               this machine already has the mesh transport
 -SkipTray               no tray console; use the browser GUI

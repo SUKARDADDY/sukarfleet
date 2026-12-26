@@ -3,7 +3,6 @@
 //! Every field is defaulted so an additive daemon change never breaks deserialization.
 
 use serde::Deserialize;
-use std::collections::HashMap;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -13,7 +12,6 @@ pub struct UiState {
     #[serde(rename = "self")]
     pub self_info: UiSelf,
     pub peers: Vec<UiPeer>,
-    pub repos: Vec<UiRepo>,
     pub faults: Vec<UiFault>,
     pub admin: UiAdmin,
     pub setup: UiSetup,
@@ -37,18 +35,7 @@ pub struct UiPeer {
     pub node_port: u16,
     pub online: bool,
     pub last_seen_ms: Option<i64>,
-    pub sync_stale: bool,
     pub paired: bool,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct UiRepo {
-    pub name: String,
-    pub path: String,
-    pub last_sync_ok_ms: Option<i64>,
-    pub last_commit: Option<String>,
-    pub sync_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -98,16 +85,6 @@ pub struct StatusSelf {
     pub machine: String,
     pub role: String,
     pub clock_vetted: bool,
-    pub repos: HashMap<String, RepoStat>,
-    pub github_push_ok_ms: HashMap<String, Option<i64>>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct RepoStat {
-    pub last_sync_ok_ms: Option<i64>,
-    pub last_commit: Option<String>,
-    pub sync_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -116,7 +93,6 @@ pub struct StatusPeer {
     pub name: String,
     pub last_seen_ms: Option<i64>,
     pub online: bool,
-    pub sync_stale: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

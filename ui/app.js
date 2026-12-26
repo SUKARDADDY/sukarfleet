@@ -43,7 +43,6 @@ const COPY = {
   enrollRevokeConfirm: (m) => `Revoke the installer for ${m}? It stops working immediately. This does NOT rotate the mesh secret it already carries, so delete the file too.`,
   enrollRevoked: (m) => `The installer for ${m} is revoked.`,
   enrollRevokeFailed: 'That installer was already used, already revoked, or is no longer on file.',
-  noRepos: 'No repositories configured.',
   noRuns: 'No admin runs since the daemon started.',
   noAudit: 'No audit entries yet.',
   noTargets: 'No paired machine to target yet.',
@@ -607,20 +606,12 @@ function renderFleet() {
   fillTable($('peers-table'), st.peers.map((p) => row([
     p.name,
     { node: el('span', 'mono', `${p.meshIp}:${p.nodePort}`) },
-    p.online ? (p.syncStale ? 'online · sync stale' : 'online') : 'offline',
+    p.online ? 'online' : 'offline',
     fmtAgo(p.lastSeenMs, st.nowMs),
     yesNo(p.paired),
     { node: el('span', 'mono', p.sshHost || p.meshIp) },
     { node: revokeButton(p.name) },
   ])), COPY.noPeers, 7);
-
-  fillTable($('repos-table'), st.repos.map((r) => row([
-    r.name,
-    { node: el('span', 'mono', r.path) },
-    fmtAgo(r.lastSyncOkMs, st.nowMs),
-    { node: el('span', 'mono', r.lastCommit ? r.lastCommit.slice(0, 12) : '—') },
-    r.syncError || '',
-  ])), COPY.noRepos, 5);
 
   renderEnroll();
 }

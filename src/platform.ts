@@ -135,7 +135,7 @@ const unsupportedServiceManager: ServiceManager = {
       ok: false,
       detail:
         `no service manager implementation for platform "${process.platform}" -- cannot restart ` +
-        `${serviceName}. Restart it by hand; sync is unaffected.`,
+        `${serviceName}. Restart it by hand.`,
     };
   },
 };
@@ -156,7 +156,7 @@ export function serviceManagerFor(platform: PlatformId = currentPlatform()): Ser
 // ---------------------------------------------------------------------------
 // Desktop notification
 //
-// Failure here is cosmetic and must NEVER block or fail a sync. Every path below swallows its
+// Failure here is cosmetic and must NEVER block or fail the daemon. Every path below swallows its
 // errors into a logged warning; nothing throws out of osNotify.
 // ---------------------------------------------------------------------------
 
