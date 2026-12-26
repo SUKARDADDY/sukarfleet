@@ -6,7 +6,7 @@
 // Everything a test box can actually have is real: real ed25519 fleet and host keys from ssh-keygen,
 // real authorized_keys/known_hosts/config.json writes through the real patchConfig, real HMAC pairing
 // over a real socket, real audit entries -- hash-chained from each machine's genesis forward --
-// verified by the real crossCheckAuditLog.
+// verified by the real checkEntries.
 //
 // Four things a test box cannot have, each substituted at a declared seam and nowhere else:
 //
@@ -33,7 +33,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
-import { AuditLog, crossCheckAuditLog } from '../src/audit';
+import { AuditLog, checkEntries } from '../src/audit';
 import { defaultConfig, patchConfig } from '../src/config';
 import { loadOrCreateMachineKey, writeSecretFile } from '../src/keys';
 import { Pairing } from '../src/pairing';
@@ -952,17 +952,12 @@ describe('what the audit log is allowed to contain', () => {
     }
   });
 
-  test('the union of both logs cross-checks clean', async () => {
-    // Everything both machines wrote, assembled the way the synced union file assembles it.
-    const entries = [...(await readAudit(anchor)), ...(await readAudit(roamer))];
-    const report = await crossCheckAuditLog(entries, {
-      nowMs: nowMs(),
-      publicKeyJwkByMachine: {
-        [ANCHOR]: anchor.key.publicKeyJwk,
-        [ROAMER]: roamer.key.publicKeyJwk,
-      },
-    });
-    expect(report.flags).toEqual([]);
+  test('both logs check clean, each against its own machine\'s key', async () => {
+    for (const node of [anchor, roamer]) {
+      const entries = await readAudit(node);
+      expect(entries.length).toBeGreaterThan(0);
+      expect(await checkEntries(entries, { publicKeyJwk: node.key.publicKeyJwk })).toEqual([]);
+    }
   });
 
   test('every completed run is matched by a requested leg on the origin', async () => {

@@ -88,6 +88,10 @@ whole file at start and every ten minutes, and raises an `audit-integrity` fault
 not verify, when a link in the chain does not match, when two entries claim one number, or when
 entries are missing. It never changes the file.
 
+Renaming a machine changes nothing here: it keeps its key. A machine that lost its key and made a new
+one cannot vouch for the entries signed with the old one, and says so as failed signatures. Move the
+old `audit-log.jsonl` and `audit-seq.json` aside together and restart the daemon to begin a new log.
+
 ## The audit log itself is damaged
 
 `this machine's audit log has N unreadable byte(s)` means bytes in `audit-log.jsonl` under the

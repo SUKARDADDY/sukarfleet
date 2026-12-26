@@ -193,6 +193,27 @@ describe('Health.evaluate: audit integrity', () => {
     expect(calls.filter((c) => c.title.includes('audit'))).toHaveLength(0);
   });
 
+  test('after a restart, a latched audit fault waits for the first check instead of recovering', async () => {
+    const damaged = {
+      invalidSignatures: 0, unacceptedForks: 0, seqGaps: 1, chainBreaks: 0,
+      localLog: { malformedLines: 1, malformedBytes: 100, totalBytes: 200 },
+    };
+    const first = new Health(healthyCfg({}), fakeNotifier().notifier);
+    await first.evaluate(t0, { ...healthySelf(), auditIntegrity: damaged }, []);
+    const keys = (await first.getState()).faults.map((f) => f.key);
+    expect(keys).toEqual(['audit-integrity:gap', 'audit-log-damaged:local']);
+
+    const { calls, notifier } = fakeNotifier();
+    const second = new Health(healthyCfg({}), notifier);
+    await second.evaluate(t0 + 1000, healthySelf(), []); // the check has not answered yet
+    await second.evaluate(t0 + 2000, { ...healthySelf(), auditIntegrity: damaged }, []);
+    expect(calls).toEqual([]); // no "recovered", no "all green", no second alarm
+    expect((await second.getState()).faults.map((f) => f.key)).toEqual(keys);
+
+    await second.evaluate(t0 + 3000, { ...healthySelf(), auditIntegrity: { invalidSignatures: 0, unacceptedForks: 0, seqGaps: 0, chainBreaks: 0 } }, []);
+    expect((await second.getState()).faults).toEqual([]);
+  });
+
   test('chain and signature faults latch separately, so neither hides the other', async () => {
     const { calls, notifier } = fakeNotifier();
     const health = new Health(healthyCfg({}), notifier);

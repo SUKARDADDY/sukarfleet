@@ -22,6 +22,8 @@ export type FaultClass =
   | 'audit-integrity'
   | 'audit-log-damaged';
 
+const AUDIT_FAULTS: ReadonlySet<FaultClass> = new Set(['audit-integrity', 'audit-log-damaged']);
+
 export interface HealthSelf {
   clockVetted: boolean;
   transportWedged: boolean;
@@ -45,10 +47,9 @@ export interface HealthSelf {
     unreachablePeers: string[]; // paired peers the lane could not reach this cycle
     configured: boolean; // ssh key + known_hosts present
   };
-  // Result of the last check of this machine's own audit log. Absent means no check has finished
-  // yet, or the last one could not read the log -- which raises nothing, the
-  // same way an absent `admin` raises no admin faults. Counts only: a fault message reaches a
-  // desktop notification, and an audit detail can carry an argv.
+  // Result of the last check of this machine's own audit log. Absent means no check has finished since
+  // the start, which raises nothing and clears nothing. Counts only: a fault message reaches a desktop
+  // notification, and an audit detail can carry an argv.
   auditIntegrity?: {
     invalidSignatures: number; // entries whose signature did not verify against this machine's key
     unacceptedForks: number; // same-seq conflicts not in this machine's fork baseline
@@ -501,6 +502,9 @@ export class Health {
     for (const key of Object.keys(this.state.faults)) {
       if (activeKeys.has(key)) continue;
       const cleared = this.state.faults[key]!;
+      // The first audit check after a start takes seconds and this loop does not wait for it. Until it
+      // has answered, an audit fault from before the restart is unknown, not recovered.
+      if (self.auditIntegrity === undefined && AUDIT_FAULTS.has(cleared.faultClass)) continue;
       delete this.state.faults[key];
       changed = true;
       pending.push({
@@ -510,7 +514,7 @@ export class Health {
       });
     }
 
-    if (active.length === 0) {
+    if (Object.keys(this.state.faults).length === 0) {
       const today = localDateString(now);
       if (this.state.digestDate !== today) {
         this.state.digestDate = today;

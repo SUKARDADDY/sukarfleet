@@ -35,7 +35,7 @@ import {
   AUDIT_KIND_ADMIN_RUN_COMPLETED,
   AUDIT_KIND_ADMIN_RUN_REFUSED,
   checkLocalLog,
-  type CrossCheckFlagKind,
+  type AuditFlagKind,
 } from './audit';
 import { startMcpServer, type McpDeps, type McpServerHandle } from './mcp';
 import { AccessOnly } from './access';
@@ -1252,14 +1252,11 @@ async function main(): Promise<void> {
   // not a reason for the daemon to stop doing its job.
   const auditLoop = scheduleLoop('audit', AUDIT_CHECK_INTERVAL_MS, async () => {
     try {
-      const report = await checkLocalLog(cfg.machine, key.publicKeyJwk, {
-        nowMs: nowMs(),
-        verifiedDigests: auditVerifiedDigests,
-      });
+      const report = await checkLocalLog(key.publicKeyJwk, auditVerifiedDigests);
       if (report.damage.malformedLines > 0) {
         log('error', 'audit: local log contains unreadable bytes -- entries may have been lost', { ...report.damage });
       }
-      const count = (kind: CrossCheckFlagKind): number => report.flags.filter((f) => f.kind === kind).length;
+      const count = (kind: AuditFlagKind): number => report.flags.filter((f) => f.kind === kind).length;
       const verdict = {
         invalidSignatures: count('signature-invalid'),
         unacceptedForks: count('seq-fork'),
@@ -1270,7 +1267,6 @@ async function main(): Promise<void> {
       if (report.flags.length > 0) {
         log('error', 'audit: found problems in the local log', {
           ...verdict,
-          // Details name machines, seqs and kinds -- never an argv, which an audit detail can carry.
           examples: report.flags.slice(0, 5).map((f) => `${f.kind}: ${f.detail}`),
         });
       } else {

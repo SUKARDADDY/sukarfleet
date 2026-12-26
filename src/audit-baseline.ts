@@ -23,10 +23,10 @@
 // the exact set of variants seen now, so a third entry appearing under an accepted seq alarms again.
 
 import {
-  allSeqForks,
-  allSeqGaps,
   loadForkBaseline,
   loadGapBaseline,
+  logForks,
+  logGaps,
   readLocalLog,
   writeForkBaseline,
   writeGapBaseline,
@@ -45,7 +45,7 @@ async function main(): Promise<number> {
 
   try {
     const { entries } = await readLocalLog();
-    const forks = allSeqForks(entries);
+    const forks = logForks(entries);
     const already = await loadForkBaseline();
     const fresh = forks.filter((f) => !already.has(f.fingerprint));
     log('info', 'audit-baseline: forks in the audit log', {
@@ -58,7 +58,7 @@ async function main(): Promise<number> {
     });
 
     if (args.includes('--gaps')) {
-      const gaps = allSeqGaps(entries);
+      const gaps = logGaps(entries);
       const acceptedGaps = await loadGapBaseline();
       const freshGaps = gaps.filter((g) => !acceptedGaps.has(g.fingerprint));
       log('info', 'audit-baseline: seq gaps in the audit log', {
