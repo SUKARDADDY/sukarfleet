@@ -10,11 +10,13 @@ that would give an attacker a working recipe before there is a fix.
 
 ## What this software is
 
-A daemon that runs on each of your machines and keeps a set of git repositories in sync between
-them over a private mesh, so an agent working on one machine sees what it wrote on another. It also
-ships an **admin lane**, off by default, which lets one machine run a privileged command on another.
+A daemon that runs on each of your machines and joins them over a private mesh, so an agent on one
+machine can see which others are up. It also ships an **admin lane**, off by default, which lets one
+machine run a privileged command on another. The admin lane is where most of the risk is, and most of
+this document is about it.
 
-The two halves have very different risk profiles and are documented separately below.
+Versions up to 0.2 also synced git repositories between machines. That lane is gone, and with it the
+ways a paired machine could run code on another through a synced file.
 
 ## Trust model
 
@@ -42,17 +44,15 @@ The two halves have very different risk profiles and are documented separately b
   the next point.
 - **Identity is an ECDSA P-256 keypair per machine**, generated locally and never transmitted. The
   private key lives at `~/.config/sukarfleet/machine-key.json`, mode 0600.
-- **Every peer-to-peer message is signed** — gossip envelopes, endpoint files, audit entries — and
-  verified against the peer's enrolled public key. HTTP requests between machines carry an
-  `x-fleet-auth` header signed over the method, path, timestamp and machine, with a 120-second
-  window.
+- **Every peer-to-peer message is signed** — gossip envelopes and endpoint files — and verified
+  against the peer's enrolled public key.
 - **The mesh is not the security boundary.** Signature verification is. A machine that joins the
   mesh without being paired can reach the ports and gets nothing.
 
 ## Access-only SSH machines
 
 Access-only registration grants agents the authority of an existing SSH account without
-installing a node or syncing repositories on that machine. These targets are separate from
+installing a node on that machine. These targets are separate from
 paired peers. Registration requires an existing private key and host-key pin on the origin,
 the enabled admin lane, and `admin.agentOrigin: "allow"`. Replacing a registration's settings
 requires an explicit `replace:true` request. Files remain on the origin; keys are not copied.
@@ -87,7 +87,7 @@ The credential is sealed at rest by the platform's own store: `systemd-creds --u
 login Keychain on macOS, DPAPI at CurrentUser scope on Windows.
 
 **What that buys:** the sealed blob is bound to this user on this host. A credential that leaks
-through a synced repository, a backup, or a copied directory is inert to whoever reads it.
+through a backup or a copied directory is inert to whoever reads it.
 
 **What it does not buy, stated plainly:**
 
@@ -143,17 +143,19 @@ refusal. Do not mistake this for sandboxing: an authorized origin has root.
 
 ### What is recorded
 
-Every admin call, refusal and pairing is appended to a signed audit log, replicated to every
-machine. Each entry is signed individually and carries a per-machine monotonic sequence number.
+Every admin call, refusal and pairing is appended to a signed audit log on the machine it happened
+on. An admin call is recorded on both sides: the origin writes the request and the result, the target
+writes what it ran. Each entry is signed individually and carries a monotonic sequence number.
 
 **What checking happens, and what it cannot see:**
 
-- **Signatures are verified on every sync tick.** The daemon cross-checks the replicated file it
-  just regenerated: an entry whose signature does not verify against the signer's enrolled key, or
-  that claims a machine with no enrolled key at all, raises a fault the same way a sync error does.
-  Two signed entries claiming one sequence number, and gaps in a machine's sequence, are reported
-  too. The check reads and never repairs — deleting a bad line would propagate that deletion to
-  every machine, and a tampered log that is loudly flagged is worth more than a quietly fixed one.
+- **Each machine checks its own log**, at start and every ten minutes. An entry whose signature does
+  not verify against this machine's key raises a fault, and so do two entries claiming one sequence
+  number and gaps in the sequence. The check reads and never repairs: a tampered log that is loudly
+  flagged is worth more than a quietly fixed one.
+- **Nobody else holds a copy.** Someone who controls a machine controls its log and the key that
+  signs it, and can replace both. What they cannot change is the other side of an admin call, which
+  is in the other machine's log. If you need more than that, copy the logs somewhere else.
 - **Entries are chained per machine, from that machine's genesis forward.** Each entry carries
   `prev`, the SHA-256 of the previous entry that machine appended, inside the signed body. A
   machine's genesis is the lowest sequence number it ever signed a `prev` into, so it is readable
@@ -162,8 +164,8 @@ machine. Each entry is signed individually and carries a per-machine monotonic s
   thing sequence numbers alone cannot: an interior entry swapped for another that the same key
   signed at the same number, which leaves the run contiguous and every signature verifying. A
   removed interior entry is caught too, but by the sequence gap rather than by the link. Line order
-  in the file is not an attack surface either way — the regenerator sorts every entry by machine,
-  sequence and bytes before any check runs. A broken link is checked over verified entries only, so
+  in the file is not an attack surface either way: every check works by sequence number. A broken
+  link is checked over verified entries only, so
   an unsigned line cannot move a machine's genesis, and it raises a critical health fault of its
   own, separate from the signature one.
 - **Truncating the newest entries of a machine's run still leaves no evidence.** A chain proves
@@ -175,29 +177,8 @@ machine. Each entry is signed individually and carries a per-machine monotonic s
 Two content rules are enforced by convention and by review:
 
 1. The **full argv** is recorded. A truncated argv makes the log useless as forensics.
-2. **Command output is never recorded** — only byte counts. The audit file reaches every machine
-   and may be pushed to a remote, so command output is precisely the sink through which a captured
-   secret would leak.
-
-## The sync lane
-
-- Repositories are synced over the mesh with signed HTTP. A conflict resolves by union merge for
-  configured union paths and newest-wins otherwise.
-- **Sync moves whatever is in the directories you configure.** If you sync a directory containing
-  secrets, those secrets reach every machine in the fleet, and any remote you have configured. This
-  software has no opinion about your file contents.
-- The daemon runs unprivileged and never needs root to sync.
-- **A `postMerge` hook turns sync into remote code execution, by design and worth saying out
-  loud.** The hook's argv comes from your own config and no peer can rewrite it. But the argv
-  commonly *names a script that lives inside the synced tree* — a regenerator, a `chezmoi apply`
-  over a dotfiles source — and the tree is exactly what a peer can write. A paired machine that
-  commits a modified script gets it executed as your user, on every machine, after the next clean
-  merge. No conflict is needed. This follows from flat peer trust, but the amplification is worth
-  a decision: keep hook targets outside the directories you sync, or accept that pairing a machine
-  grants it code execution on the rest of the fleet.
-- **Newest-wins is decided by the git author timestamp, which the author controls.** A peer that
-  stamps a future date wins every non-union conflict. The losing side is preserved under
-  `.sync-conflicts/`, so this demotes content rather than destroying it.
+2. **Command output is never recorded** — only byte counts. The log can be read over MCP and gets
+   copied around, so command output is precisely the sink through which a captured secret would leak.
 
 ## The machine-wide Windows node
 
@@ -244,26 +225,18 @@ when it creates the token, so a later upgrade keeps your narrowed list. The daem
 every request, so leave the service account's own read entry alone. Nothing else in the install depends on
 `Users` being able to read that file.
 
-**The token ACL alone is not a boundary against an account that can write the checkout.** An account
-that can write a repository's `.git` can make git run its code as the service account: a filter
-driver, a merge driver, `diff.external` and similar settings live in that repository's own config
-and run during `git add`, `git status` and `git merge`, and the service account can read the token
-and the machine identity. The service pins `core.hooksPath` and `core.fsmonitor` above repository
-config (see "git hooks" below), and git has no switch that covers the rest. So when you narrow the token to a group,
-take write access to the shared root away from the accounts you exclude in the same step:
+**The shared root has an access list of its own.** Narrowing the token does not narrow it. The node
+keeps nothing there (see below), so this matters only for what the accounts on the PC keep in it:
 
 ```powershell
 icacls C:\AI_Agent /T /remove:g "BUILTIN\Users"
 icacls C:\AI_Agent /T /grant:r "sukarfleet-operators:(OI)(CI)(M)"
 ```
 
-Use the same group as for the token. An account outside it loses both read and write access to that
-tree. Repositories the installer left outside the
-shared root, because they sit under a dot-directory of an adopted profile, carry their own access
-list: apply the same two commands to each of them. The installer lays down the shared root's
-access list once, on the first machine-wide install, and records that in
-`C:\ProgramData\sukarfleet\node\shared-root-acl.applied`. Later upgrades leave your list as it is
-and only check the service account's own access, so narrow it once, after the first install.
+The installer lays down the shared root's access list once, on the first machine-wide install, and
+records that in `C:\ProgramData\sukarfleet\node\shared-root-acl.applied`. Later upgrades leave your
+list as it is and only check the service account's own access, so narrow it once, after the first
+install.
 
 With the default, every local account is trusted, as stated above, and none of this applies.
 
@@ -276,35 +249,29 @@ virtual account cannot be granted the service logon right, the installer falls b
 and says so in its log, and `sc qc sukarfleet-node` is how you check which one you got.
 
 **git hooks do not run under the service account.** The service is handed a `GIT_CONFIG_GLOBAL` of its
-own, and that file points `core.hooksPath` at an empty directory. A peer that commits a `post-merge`
-script into a synced repository gets nothing on a machine-wide Windows node. A repository's own
+own, and that file points `core.hooksPath` at an empty directory. A repository's own
 `.git/config` ranks above the global file, so the service also sets `GIT_CONFIG_COUNT` with
 `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>` (the ranking of `git -c`, above every config file)
 to pin `core.hooksPath`, `core.fsmonitor=false` and `commit.gpgsign=false`. Those entries need git
-2.31 or newer; the installer refuses an older git. Filter, merge and diff drivers are not covered
-by any switch, which is why the access list on the shared root matters (see above). **This does not disable
-the `postMerge` hook in this project's own config**, which is argv you wrote in your config file: the
-amplification described under "The sync lane" is unchanged, and so is the advice to keep hook targets
-outside the directories you sync.
+2.31 or newer; the installer refuses an older git. The daemon itself runs git only on its own state
+directory.
 
-**The shared root is writable by every local account.** A machine-wide install keeps the synced
-repositories in one tree, `C:\AI_Agent`, and grants `BUILTIN\Users` modify on it, because two accounts
-working in one tree is the whole point of the scope. Whatever any local account writes there is
-committed by the daemon and reaches every paired machine. Read write access to that directory as
-write access to the fleet's synced content.
+**The shared root is writable by every local account.** A machine-wide install creates `C:\AI_Agent` and
+grants `BUILTIN\Users` modify on it. Versions up to 0.2 kept synced repositories there. The node
+neither reads nor writes it now, and the installer still creates it so that existing machines keep
+working.
 
 **"Same-user processes are trusted" reads differently in each scope.** Per-user, it is the sentence at
 the top of "Known limitations": code running as you has what you have. Machine-wide, the daemon's user
-is a service account nobody signs in as, so the equivalent sentence is about the token and the tree:
-code running as any local account can read the token, drive the node, and write into the synced
-content the whole fleet receives.
+is a service account nobody signs in as, so the equivalent sentence is about the token: code running
+as any local account can read it and drive the node.
 
 ### Accounts that must not operate the node
 
 The default above assumes every account on the PC belongs to a person you trust. A PC that also
 runs CI under its own local account breaks that, for example a GitHub Actions runner that runs as
 `ci-runner`. Every job that runner picks up can read the console token and drive the node (peers,
-audit log, config), and can write synced content that reaches every paired machine. The operators
+audit log, config). The operators
 group above is all or nothing: it would also cut off family accounts that should keep normal access.
 
 **Exclude CI and service accounts on a machine-wide node.** The installer takes a list of local
@@ -435,12 +402,9 @@ above: every local account is an operator.
 - **Loopback is not a caller identity.** Local HTTP surfaces reject cross-origin and cross-site
   requests, because a web page in a browser on your machine can reach `127.0.0.1`. If you run
   untrusted local code, it can reach these surfaces.
-- **Clock skew matters.** Signed requests carry a timestamp with a 120-second window. A badly wrong
-  clock breaks sync rather than weakening it. A paired peer that reports a wildly wrong clock can
-  push a small fleet's median past the threshold and stall its own peers' syncing.
-- **Request signatures do not cover the request body,** and there is no replay cache inside the
-  120-second window. On the read-only git routes this grants a replayer nothing the captured
-  header already granted.
+- **Clock skew matters.** Heartbeats and pairing messages carry a timestamp and are refused when it is
+  too far off. A badly wrong clock makes a machine look offline and makes pairing refuse, rather than
+  weakening either.
 - **The audit log is chained, but not at its tail.** An entry edited or replaced after a machine's
   genesis is detected; a machine truncating its own most recent entries still leaves nothing to
   detect. See "What is recorded" above.

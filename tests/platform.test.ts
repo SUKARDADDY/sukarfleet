@@ -72,8 +72,7 @@ describe('service manager', () => {
     const res = await serviceManagerFor('unknown').restart('mesh.service');
     expect(res.ok).toBe(false);
     expect(res.detail).toContain('no service manager implementation');
-    // And it says the consequence out loud: sync keeps working.
-    expect(res.detail).toContain('sync is unaffected');
+    expect(res.detail).toContain('Restart it by hand');
   });
 });
 
@@ -108,7 +107,7 @@ describe('notification backend', () => {
 });
 
 describe('a failed notification never reaches the caller', () => {
-  // Notification failure is cosmetic. A sync is not. Nothing here may propagate.
+  // Notification failure is cosmetic. Nothing here may propagate.
   test('osNotify swallows a failing backend', async () => {
     await osNotify('critical', 'title', 'body', async () => ({ code: 1, stdout: '', stderr: 'no session bus' }));
   });

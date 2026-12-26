@@ -50,7 +50,7 @@ async function harness() {
 }
 const request = { machine: 'beta', argv: ['/usr/bin/printf', '%s', `spaces 'quotes' $HOME ; touch /bad`], reason: 'verify native access' };
 
-test('legacy config and access registration preserve peers, repositories and unknown keys', async () => {
+test('legacy config and access registration preserve peers and unknown keys', async () => {
   const h = await harness();
   const raw = JSON.parse(await readFile(h.configPath, 'utf8')); delete raw.accessTargets; raw.futureField = 'keep';
   await writeFile(h.configPath, JSON.stringify(raw));
@@ -58,7 +58,7 @@ test('legacy config and access registration preserve peers, repositories and unk
   expect(result.isError).toBeUndefined();
   const saved = JSON.parse(await readFile(h.configPath, 'utf8'));
   expect(saved.accessTargets).toEqual([h.target]); expect(saved.futureField).toBe('keep');
-  expect(saved.peers).toEqual(raw.peers); expect(saved.repos).toEqual(raw.repos);
+  expect(saved.peers).toEqual(raw.peers);
   expect(h.calls.every((c) => c.argv[0] === 'ssh-keygen')).toBe(true);
 });
 
@@ -71,14 +71,14 @@ test('registration cannot silently replace trust and is idempotent for the same 
   expect((await h.access.call('fleet.access_register', { ...args, user: 'another', replace: true })).isError).toBeUndefined();
 });
 
-test('a native broker command is persisted explicitly without changing sync configuration', async () => {
+test('a native broker command is persisted explicitly without changing the peers', async () => {
   const h = await harness();
   const screenshotCommand = ['/opt/native-capture', '--output', '{output}'];
   const result = await h.access.call('fleet.access_register', { machine: h.target.name, ...h.target,
     screenshotCommand, replace: true, reason: 'use a native desktop permission broker' });
   expect(result.isError).toBeUndefined();
   expect((await loadConfig(h.configPath)).accessTargets?.[0]?.screenshotCommand).toEqual(screenshotCommand);
-  expect(h.cfg.peers).toEqual([]); expect(h.cfg.repos).toEqual([]);
+  expect(h.cfg.peers).toEqual([]);
 });
 
 test('disabled lane, agent refusal, missing reason, malformed argv and unknown targets never connect', async () => {
@@ -91,7 +91,7 @@ test('disabled lane, agent refusal, missing reason, malformed argv and unknown t
     expect((await h.access.call('fleet.run', args)).isError).toBe(true);
   }
   expect(h.calls).toHaveLength(0);
-  expect(decode(await h.access.call('fleet.access_list', {})).machines[0].sync).toBe(false);
+  expect(decode(await h.access.call('fleet.access_list', {})).machines[0].mode).toBe('access-only');
 });
 
 test('missing pin and unsafe private-key permissions prevent SSH', async () => {
@@ -229,9 +229,9 @@ test('Windows registration persists through the MCP handler without modifying a 
       name: 'fleet.access_register', arguments: { machine: 'beta', ...h.target, platform: 'windows', replace: true, reason: 'native Windows access' } } }) }));
   const registered = (await response.json() as any).result;
   expect(registered.isError).toBeUndefined();
-  expect(decode(registered)).toMatchObject({ registered: true, mode: 'ssh-access', sync: true });
+  expect(decode(registered)).toMatchObject({ registered: true, mode: 'ssh-access' });
   expect((await loadConfig(h.configPath)).accessTargets?.[0]?.platform).toBe('windows');
-  expect(decode(await h.access.call('fleet.access_list', {})).machines[0]).toMatchObject({ mode: 'ssh-access', sync: true, platform: 'windows' });
+  expect(decode(await h.access.call('fleet.access_list', {})).machines[0]).toMatchObject({ mode: 'ssh-access', platform: 'windows' });
   expect(h.cfg.peers).toHaveLength(1);
 });
 

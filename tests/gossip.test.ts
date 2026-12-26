@@ -35,13 +35,15 @@ function emptyPayload(): PresencePayload {
   return { repos: {}, githubPushOkMs: {}, clockMs: Date.now(), flags: [] };
 }
 
-function payloadWithRepo(lastSyncOkMs: number | null): PresencePayload {
-  return {
-    repos: { demo: { lastSyncOkMs, lastCommit: 'abc123', syncError: null } },
-    githubPushOkMs: { demo: lastSyncOkMs },
+// What a 0.2 peer that still syncs repositories puts in every envelope it signs.
+function payloadFromSyncingPeer(): PresencePayload {
+  const payload = {
+    repos: { demo: { lastSyncOkMs: null, lastCommit: 'abc123', syncError: 'boom' } },
+    githubPushOkMs: { demo: null },
     clockMs: Date.now(),
     flags: [],
   };
+  return payload as unknown as PresencePayload;
 }
 
 function buildCfg(machine: string, peers: PeerConfig[]): FleetConfig {
@@ -50,7 +52,7 @@ function buildCfg(machine: string, peers: PeerConfig[]): FleetConfig {
     ...base,
     peers,
     intervals: { ...base.intervals, gossipSec: 1 },
-    thresholds: { ...base.thresholds, peerOfflineFactor: 2, syncStaleMin: 1 },
+    thresholds: { ...base.thresholds, peerOfflineFactor: 2 },
   };
 }
 
@@ -194,24 +196,28 @@ describe('Gossip.getPeerViews online/offline + sync-stale', () => {
     const view = strangerGossip.getPeerViews(Date.now())[0]!;
     expect(view.online).toBe(false);
     expect(view.lastSeenMs).toBeNull();
-    expect(view.syncStale).toBe(true);
   });
 
-  test('flags syncStale from the envelope payload independent of online status', async () => {
+  test('an envelope from a 0.2 peer that still syncs is accepted, and its repo state is ignored', async () => {
     const laptopKey = await generateMachineKey('beta');
     const peers: PeerConfig[] = [
       { name: 'beta', meshIp: '127.0.0.1', nodePort: 7710, publicKeyJwk: laptopKey.publicKeyJwk },
     ];
-    const cfg = buildCfg('alpha', peers); // syncStaleMin=1 -> stale window 60000ms
-    const popGossip = new Gossip(cfg, await generateMachineKey('alpha'), emptyPayload);
-    const now = Date.now();
-    const laptopGossip = new Gossip(buildCfg('beta', []), laptopKey, () => payloadWithRepo(now));
+    const popGossip = new Gossip(buildCfg('alpha', peers), await generateMachineKey('alpha'), emptyPayload);
+    const laptopGossip = new Gossip(buildCfg('beta', []), laptopKey, payloadFromSyncingPeer);
 
-    const envelope = await laptopGossip.buildEnvelope();
-    await popGossip.receive(envelope, peers);
+    expect(await popGossip.receive(await laptopGossip.buildEnvelope(), peers)).toBe(true);
+    const view = popGossip.getPeerViews(Date.now())[0]!;
+    expect(view.online).toBe(true);
+    expect(Object.keys(view).sort()).toEqual(['lastEnvelope', 'lastSeenMs', 'name', 'online']);
+  });
 
-    expect(popGossip.getPeerViews(now + 10_000)[0]!.syncStale).toBe(false);
-    expect(popGossip.getPeerViews(now + 120_000)[0]!.syncStale).toBe(true);
+  test('what this node sends carries the two empty fields a 0.2 peer reads', async () => {
+    // gossip.ts in 0.2 runs exactly this over every envelope it holds. A missing field throws there.
+    const gossip = new Gossip(buildCfg('alpha', []), await generateMachineKey('alpha'), emptyPayload);
+    const sent = JSON.parse(JSON.stringify(await gossip.buildEnvelope())) as GossipEnvelope;
+    expect(Object.values(sent.payload.repos)).toEqual([]);
+    expect(Object.values(sent.payload.githubPushOkMs)).toEqual([]);
   });
 });
 

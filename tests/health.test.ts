@@ -7,8 +7,7 @@ import { Health, formatDuration } from '../src/health';
 import type { HealthSelf } from '../src/health';
 import type { Urgency } from '../src/notify';
 import { defaultConfig } from '../src/config';
-import { SYNC_DEFERRED_PREFIX } from '../src/util';
-import type { FleetConfig, PeerView, GossipEnvelope } from '../src/types';
+import type { FleetConfig, PeerView } from '../src/types';
 
 interface NotifyCall {
   urgency: Urgency;
@@ -35,28 +34,15 @@ function healthyCfg(overrides: Partial<FleetConfig['thresholds']> = {}, role: Fl
 
 function healthySelf(): HealthSelf {
   return {
-    repos: {},
-    githubPushOkMs: {},
     clockVetted: true,
     transportWedged: false,
     anchorReachable: null,
   };
 }
 
-function envelopeWithRepoStat(machine: string, tsMs: number, lastSyncOkMs: number | null): GossipEnvelope {
-  return {
-    v: 1,
-    machine,
-    tsMs,
-    seq: 1,
-    payload: {
-      repos: { repoA: { lastSyncOkMs, lastCommit: 'deadbeef', syncError: null } },
-      githubPushOkMs: {},
-      clockMs: tsMs,
-      flags: [],
-    },
-    sigB64: 'test-sig',
-  };
+// One critical fault per named machine: the class these tests use when they need "some fault".
+function mismatch(...machines: string[]): NonNullable<HealthSelf['admin']> {
+  return { credentialStale: false, hostkeyMismatch: machines, unreachablePeers: [], configured: true };
 }
 
 let prevState: string | undefined;
@@ -100,16 +86,16 @@ describe('Health.evaluate: audit integrity', () => {
     const { calls, notifier } = fakeNotifier();
     const health = new Health(healthyCfg({}), notifier);
     const self = healthySelf();
-    self.auditIntegrity = { invalidSignatures: 0, unverifiableSigners: 0, unacceptedForks: 0, seqGaps: 0, chainBreaks: 0 };
+    self.auditIntegrity = { invalidSignatures: 0, unacceptedForks: 0, seqGaps: 0, chainBreaks: 0 };
     await health.evaluate(t0, self, []);
     expect(calls.filter((c) => c.title.includes('audit'))).toHaveLength(0);
   });
 
-  test('a bad signature is critical — somebody edited the replicated log', async () => {
+  test('a bad signature is critical — somebody edited the log', async () => {
     const { calls, notifier } = fakeNotifier();
     const health = new Health(healthyCfg({}), notifier);
     const self = healthySelf();
-    self.auditIntegrity = { invalidSignatures: 2, unverifiableSigners: 0, unacceptedForks: 0, seqGaps: 0, chainBreaks: 0 };
+    self.auditIntegrity = { invalidSignatures: 2, unacceptedForks: 0, seqGaps: 0, chainBreaks: 0 };
     await health.evaluate(t0, self, []);
     const audit = calls.filter((c) => c.title.includes('audit'));
     expect(audit).toHaveLength(1);
@@ -125,7 +111,7 @@ describe('Health.evaluate: audit integrity', () => {
     const { calls, notifier } = fakeNotifier();
     const health = new Health(healthyCfg({}), notifier);
     const self = healthySelf();
-    self.auditIntegrity = { invalidSignatures: 0, unverifiableSigners: 0, unacceptedForks: 0, seqGaps: 0, chainBreaks: 1 };
+    self.auditIntegrity = { invalidSignatures: 0, unacceptedForks: 0, seqGaps: 0, chainBreaks: 1 };
     await health.evaluate(t0, self, []);
     const audit = calls.filter((c) => c.title.includes('audit'));
     expect(audit).toHaveLength(1);
@@ -139,7 +125,7 @@ describe('Health.evaluate: audit integrity', () => {
     const { calls, notifier } = fakeNotifier();
     const health = new Health(healthyCfg({}), notifier);
     const self = healthySelf();
-    self.auditIntegrity = { invalidSignatures: 0, unverifiableSigners: 0, unacceptedForks: 0, seqGaps: 0, chainBreaks: 0 };
+    self.auditIntegrity = { invalidSignatures: 0, unacceptedForks: 0, seqGaps: 0, chainBreaks: 0 };
     await health.evaluate(t0, self, []);
     expect(calls.filter((c) => c.title.includes('audit'))).toHaveLength(0);
   });
@@ -152,7 +138,7 @@ describe('Health.evaluate: audit integrity', () => {
     const health = new Health(healthyCfg({}), notifier);
     const self = healthySelf();
     self.auditIntegrity = {
-      invalidSignatures: 0, unverifiableSigners: 0, unacceptedForks: 0, seqGaps: 0, chainBreaks: 0,
+      invalidSignatures: 0, unacceptedForks: 0, seqGaps: 0, chainBreaks: 0,
       localLog: { malformedLines: 1, malformedBytes: 296366, totalBytes: 334836 },
     };
     await health.evaluate(t0, self, []);
@@ -171,7 +157,7 @@ describe('Health.evaluate: audit integrity', () => {
     const health = new Health(cfg, notifier);
     const self = healthySelf();
     self.auditIntegrity = {
-      invalidSignatures: 0, unverifiableSigners: 0, unacceptedForks: 0, seqGaps: 0, chainBreaks: 0,
+      invalidSignatures: 0, unacceptedForks: 0, seqGaps: 0, chainBreaks: 0,
       localLog: { malformedLines: 1, malformedBytes: 100, totalBytes: 200 },
     };
     await health.evaluate(t0, self, []);
@@ -187,7 +173,7 @@ describe('Health.evaluate: audit integrity', () => {
     // And it does clear if the file ever reads whole again. Asserted on state rather than on the
     // notification title: a tick that clears the last fault also queues the all-green digest, and
     // two pending items coalesce into one "N fault updates" toast.
-    self.auditIntegrity = { invalidSignatures: 0, unverifiableSigners: 0, unacceptedForks: 0, seqGaps: 0, chainBreaks: 0, localLog: { malformedLines: 0, malformedBytes: 0, totalBytes: 200 } };
+    self.auditIntegrity = { invalidSignatures: 0, unacceptedForks: 0, seqGaps: 0, chainBreaks: 0, localLog: { malformedLines: 0, malformedBytes: 0, totalBytes: 200 } };
     await health.evaluate(t0 + repeatMs * 6, self, []);
     expect((await health.getState()).faults.map((f) => f.key)).not.toContain('audit-log-damaged:local');
   });
@@ -197,25 +183,46 @@ describe('Health.evaluate: audit integrity', () => {
     const health = new Health(healthyCfg({}), notifier);
     const self = healthySelf();
     self.auditIntegrity = {
-      invalidSignatures: 0, unverifiableSigners: 0, unacceptedForks: 0, seqGaps: 0, chainBreaks: 0,
+      invalidSignatures: 0, unacceptedForks: 0, seqGaps: 0, chainBreaks: 0,
       localLog: { malformedLines: 0, malformedBytes: 0, totalBytes: 4096 },
     };
     await health.evaluate(t0, self, []);
     // A caller that reports no localLog at all (a pre-existing caller) must raise nothing either.
-    self.auditIntegrity = { invalidSignatures: 0, unverifiableSigners: 0, unacceptedForks: 0, seqGaps: 0, chainBreaks: 0 };
+    self.auditIntegrity = { invalidSignatures: 0, unacceptedForks: 0, seqGaps: 0, chainBreaks: 0 };
     await health.evaluate(t0 + 1000, self, []);
     expect(calls.filter((c) => c.title.includes('audit'))).toHaveLength(0);
+  });
+
+  test('after a restart, a latched audit fault waits for the first check instead of recovering', async () => {
+    const damaged = {
+      invalidSignatures: 0, unacceptedForks: 0, seqGaps: 1, chainBreaks: 0,
+      localLog: { malformedLines: 1, malformedBytes: 100, totalBytes: 200 },
+    };
+    const first = new Health(healthyCfg({}), fakeNotifier().notifier);
+    await first.evaluate(t0, { ...healthySelf(), auditIntegrity: damaged }, []);
+    const keys = (await first.getState()).faults.map((f) => f.key);
+    expect(keys).toEqual(['audit-integrity:gap', 'audit-log-damaged:local']);
+
+    const { calls, notifier } = fakeNotifier();
+    const second = new Health(healthyCfg({}), notifier);
+    await second.evaluate(t0 + 1000, healthySelf(), []); // the check has not answered yet
+    await second.evaluate(t0 + 2000, { ...healthySelf(), auditIntegrity: damaged }, []);
+    expect(calls).toEqual([]); // no "recovered", no "all green", no second alarm
+    expect((await second.getState()).faults.map((f) => f.key)).toEqual(keys);
+
+    await second.evaluate(t0 + 3000, { ...healthySelf(), auditIntegrity: { invalidSignatures: 0, unacceptedForks: 0, seqGaps: 0, chainBreaks: 0 } }, []);
+    expect((await second.getState()).faults).toEqual([]);
   });
 
   test('chain and signature faults latch separately, so neither hides the other', async () => {
     const { calls, notifier } = fakeNotifier();
     const health = new Health(healthyCfg({}), notifier);
     const self = healthySelf();
-    self.auditIntegrity = { invalidSignatures: 0, unverifiableSigners: 0, unacceptedForks: 0, seqGaps: 0, chainBreaks: 1 };
+    self.auditIntegrity = { invalidSignatures: 0, unacceptedForks: 0, seqGaps: 0, chainBreaks: 1 };
     await health.evaluate(t0, self, []);
     expect(calls.filter((c) => c.title.includes('audit'))).toHaveLength(1);
 
-    self.auditIntegrity = { invalidSignatures: 1, unverifiableSigners: 0, unacceptedForks: 0, seqGaps: 0, chainBreaks: 1 };
+    self.auditIntegrity = { invalidSignatures: 1, unacceptedForks: 0, seqGaps: 0, chainBreaks: 1 };
     await health.evaluate(t0 + 1000, self, []);
     const audit = calls.filter((c) => c.title.includes('audit'));
     expect(audit).toHaveLength(2);
@@ -226,12 +233,12 @@ describe('Health.evaluate: audit integrity', () => {
     const { calls, notifier } = fakeNotifier();
     const health = new Health(healthyCfg({}), notifier);
     const self = healthySelf();
-    self.auditIntegrity = { invalidSignatures: 0, unverifiableSigners: 0, unacceptedForks: 0, seqGaps: 1, chainBreaks: 0 };
+    self.auditIntegrity = { invalidSignatures: 0, unacceptedForks: 0, seqGaps: 1, chainBreaks: 0 };
     await health.evaluate(t0, self, []);
     expect(calls.filter((c) => c.title.includes('audit'))).toHaveLength(1);
 
     // A real forgery now appears while the gap fault is still latched: it must still notify.
-    self.auditIntegrity = { invalidSignatures: 1, unverifiableSigners: 0, unacceptedForks: 0, seqGaps: 1, chainBreaks: 0 };
+    self.auditIntegrity = { invalidSignatures: 1, unacceptedForks: 0, seqGaps: 1, chainBreaks: 0 };
     await health.evaluate(t0 + 1000, self, []);
     const audit = calls.filter((c) => c.title.includes('audit'));
     expect(audit).toHaveLength(2);
@@ -247,12 +254,12 @@ describe('Health.evaluate', () => {
 
     const t0 = Date.UTC(2026, 0, 1, 12, 0, 0);
     const self = healthySelf();
-    self.repos.repoA = { lastSyncOkMs: t0, lastCommit: 'abc', syncError: 'boom' };
+    self.admin = mismatch('beta');
 
     await health.evaluate(t0, self, []);
     expect(calls.length).toBe(1);
     expect(calls[0]!.urgency).toBe('critical');
-    expect(calls[0]!.body).toContain('boom');
+    expect(calls[0]!.body).toContain('beta: admin host key');
 
     // 5 minutes later: still within the 10-minute repeat window, no re-notify.
     await health.evaluate(t0 + 5 * 60000, self, []);
@@ -261,7 +268,7 @@ describe('Health.evaluate', () => {
     // Past the repeat window: latch re-raises.
     await health.evaluate(t0 + 10 * 60000 + 1, self, []);
     expect(calls.length).toBe(2);
-    expect(calls[1]!.body).toContain('boom');
+    expect(calls[1]!.body).toContain('beta: admin host key');
   });
 
   // P5: a cleared fault and the same-tick all-green digest are two notification-worthy events
@@ -274,13 +281,12 @@ describe('Health.evaluate', () => {
 
     const t0 = Date.UTC(2026, 0, 1, 12, 0, 0);
     const self = healthySelf();
-    self.repos.repoA = { lastSyncOkMs: t0, lastCommit: 'abc', syncError: 'boom' };
+    self.admin = mismatch('beta');
     await health.evaluate(t0, self, []);
     expect(calls.length).toBe(1); // single fault, unchanged format
-    expect(calls[0]!.title).toBe('sukarfleet: sync error');
+    expect(calls[0]!.title).toBe('sukarfleet: admin host key mismatch');
 
     const healed = healthySelf();
-    healed.repos.repoA = { lastSyncOkMs: t0, lastCommit: 'abc', syncError: null };
     await health.evaluate(t0 + 60000, healed, []);
     expect(calls.length).toBe(2);
     const batch = calls[1]!;
@@ -336,7 +342,7 @@ describe('Health.evaluate', () => {
     const cfg = healthyCfg({ alarmRepeatMin: 10 });
     const t0 = Date.UTC(2026, 0, 1, 12, 0, 0);
     const self = healthySelf();
-    self.repos.repoA = { lastSyncOkMs: t0, lastCommit: 'abc', syncError: 'boom' };
+    self.admin = mismatch('beta');
 
     const first = fakeNotifier();
     const healthA = new Health(cfg, first.notifier);
@@ -355,50 +361,32 @@ describe('Health.evaluate', () => {
 
     const state = await healthB.getState();
     expect(state.faults.length).toBe(1);
-    expect(state.faults[0]!.key).toBe('self-sync-error:repoA');
+    expect(state.faults[0]!.key).toBe('admin-hostkey-mismatch:beta');
   });
 
-  test('a deferral note in syncError is shown, never alarmed on; the stale check still applies', async () => {
-    const cfg = healthyCfg({ syncStaleMin: 30 });
-    const { calls, notifier } = fakeNotifier();
-    const health = new Health(cfg, notifier);
+  test('faults an older version latched for a check that is gone are dropped, not announced as recovered', async () => {
+    // What 0.2 leaves in health.json when it is upgraded with a sync fault still active. Announcing
+    // "recovered" for each would say the repository is syncing again, and it never will.
     const t0 = Date.UTC(2026, 0, 1, 12, 0, 0);
-    const self = healthySelf();
-    self.repos.repoA = {
-      lastSyncOkMs: t0,
-      lastCommit: 'abc',
-      syncError: `${SYNC_DEFERRED_PREFIX}waiting for another git to release .git/index.lock (since 2026-01-01T12:00:00.000Z)`,
-    };
-
-    await health.evaluate(t0 + 11 * 60000, self, []);
-    expect((await health.getState()).faults).toEqual([]);
-    expect(calls).toEqual([expect.objectContaining({ title: 'sukarfleet: all green' })]);
-
-    // Past syncStaleMin the ordinary stale fault fires, as it would with no note at all.
-    await health.evaluate(t0 + 31 * 60000, self, []);
-    expect((await health.getState()).faults.map((f) => f.key)).toEqual(['self-sync-stale:repoA']);
-  });
-
-  test('peer online-but-stale wording matches "online, sync stale 47m"', async () => {
-    const cfg = healthyCfg();
+    const old = (faultClass: string) => ({ faultClass, message: 'm', urgency: 'critical', firstSeenMs: t0, lastNotifiedMs: t0 });
+    await writeFile(join(tmpDir, 'health.json'), JSON.stringify({
+      faults: {
+        'self-sync-error:repoA': old('self-sync-error'),
+        'self-sync-stale:repoA': old('self-sync-stale'),
+        'github-push-stale:repoA': old('github-push-stale'),
+        'peer-online-sync-stale:beta': old('peer-online-sync-stale'),
+        'admin-hostkey-mismatch:beta': old('admin-hostkey-mismatch'),
+      },
+      digestDate: '2026-01-01',
+    }));
     const { calls, notifier } = fakeNotifier();
-    const health = new Health(cfg, notifier);
+    const health = new Health(healthyCfg(), notifier);
+    expect((await health.getState()).faults.map((f) => f.key)).toEqual(['admin-hostkey-mismatch:beta']);
+
     const self = healthySelf();
-
-    const t0 = Date.UTC(2026, 0, 1, 12, 0, 0);
-    const lastSyncOkMs = t0 - 47 * 60000;
-    const peer: PeerView = {
-      name: 'beta',
-      lastSeenMs: t0 - 1000,
-      lastEnvelope: envelopeWithRepoStat('beta', t0 - 1000, lastSyncOkMs),
-      online: true,
-      syncStale: true,
-    };
-
-    await health.evaluate(t0, self, [peer]);
-    expect(calls.length).toBe(1);
-    expect(calls[0]!.body).toBe('beta: online, sync stale 47m');
-    expect(calls[0]!.urgency).toBe('normal');
+    self.admin = mismatch('beta');
+    await health.evaluate(t0 + 60000, self, []);
+    expect(calls).toEqual([]); // the one real fault is still latched, inside its repeat window
   });
 
   test('a peer offline inside the grace window raises nothing at all', async () => {
@@ -415,7 +403,6 @@ describe('Health.evaluate', () => {
       lastSeenMs: t0 - 3600_000,
       lastEnvelope: null,
       online: false,
-      syncStale: true,
     };
     await health.evaluate(t0, self, [peer]);
     expect(calls.some((c) => c.title.includes('peer offline'))).toBe(false);
@@ -434,7 +421,6 @@ describe('Health.evaluate', () => {
       lastSeenMs: t0 - 14 * 3600_000,
       lastEnvelope: null,
       online: false,
-      syncStale: true,
     };
     await health.evaluate(t0, self, [peer]);
     expect(calls.length).toBe(1);
@@ -452,7 +438,6 @@ describe('Health.evaluate', () => {
       lastSeenMs: t0 - 60_000,
       lastEnvelope: null,
       online: false,
-      syncStale: true,
     };
     await health.evaluate(t0, healthySelf(), [peer]);
     expect(calls.length).toBe(1);
@@ -464,7 +449,7 @@ describe('Health.evaluate', () => {
     const { calls, notifier } = fakeNotifier();
     const health = new Health(cfg, notifier);
     const t0 = Date.UTC(2026, 0, 1, 12, 0, 0);
-    const peer: PeerView = { name: 'beta', lastSeenMs: null, lastEnvelope: null, online: false, syncStale: true };
+    const peer: PeerView = { name: 'beta', lastSeenMs: null, lastEnvelope: null, online: false };
     await health.evaluate(t0, healthySelf(), [peer]);
     expect(calls.length).toBe(1);
     expect(calls[0]!.body).toBe('beta: offline, never seen');
@@ -483,7 +468,6 @@ describe('Health.evaluate', () => {
       lastSeenMs: t0 - 2 * 3600_000,
       lastEnvelope: null,
       online: false,
-      syncStale: true,
     };
 
     await health.evaluate(t0, healthySelf(), [offline]);
@@ -500,7 +484,6 @@ describe('Health.evaluate', () => {
       lastSeenMs: t0 + 49 * 3600_000,
       lastEnvelope: null,
       online: true,
-      syncStale: false,
     };
     await health.evaluate(t0 + 49 * 3600_000, healthySelf(), [back]);
     expect(calls.length).toBe(2);
@@ -522,7 +505,6 @@ describe('Health.evaluate', () => {
       lastSeenMs: t0 - 3600_000,
       lastEnvelope: null,
       online: false,
-      syncStale: true,
     };
     await health.evaluate(t0, self, [peer]);
     expect(calls.length).toBe(1);
@@ -541,9 +523,8 @@ describe('Health.evaluate', () => {
     const peer: PeerView = {
       name: 'beta',
       lastSeenMs: t0 - 1000,
-      lastEnvelope: envelopeWithRepoStat('beta', t0 - 1000, t0 - 1000),
+      lastEnvelope: null,
       online: true,
-      syncStale: false,
     };
     await health.evaluate(t0, self, [peer]);
     expect(calls.length).toBe(1);
@@ -580,7 +561,6 @@ describe('Health.evaluate', () => {
       lastSeenMs: t0 - 20 * 3600_000,
       lastEnvelope: null,
       online: false,
-      syncStale: true,
     };
     await health.evaluate(t0, healthySelf(), [peer]);
 
@@ -691,8 +671,7 @@ describe('Health.evaluate: notification coalescing (P5) + notifications.os knob'
     const { calls, notifier } = fakeNotifier();
     const health = new Health(cfg, notifier);
     const self = healthySelf();
-    self.repos.repoA = { lastSyncOkMs: t0, lastCommit: 'a', syncError: 'boom-a' };
-    self.repos.repoB = { lastSyncOkMs: t0, lastCommit: 'b', syncError: 'boom-b' };
+    self.admin = mismatch('beta', 'gamma');
     self.transportWedged = true;
 
     await health.evaluate(t0, self, []);
@@ -700,8 +679,8 @@ describe('Health.evaluate: notification coalescing (P5) + notifications.os knob'
     expect(calls.length).toBe(1);
     expect(calls[0]!.title).toBe('sukarfleet: 3 fault updates');
     expect(calls[0]!.urgency).toBe('critical');
-    expect(calls[0]!.body).toContain('boom-a');
-    expect(calls[0]!.body).toContain('boom-b');
+    expect(calls[0]!.body).toContain('beta');
+    expect(calls[0]!.body).toContain('gamma');
     expect(calls[0]!.body).toContain('wedged');
   });
 
@@ -713,7 +692,7 @@ describe('Health.evaluate: notification coalescing (P5) + notifications.os knob'
     const { calls, notifier } = fakeNotifier();
     const health = new Health(cfg, notifier);
     const self = healthySelf();
-    self.repos.repoA = { lastSyncOkMs: t0, lastCommit: 'a', syncError: 'boom-a' }; // critical
+    self.admin = mismatch('beta'); // critical
     self.transportWedged = true; // critical
     self.clockVetted = false; // low, non-critical
 
@@ -722,7 +701,7 @@ describe('Health.evaluate: notification coalescing (P5) + notifications.os knob'
     expect(calls.length).toBe(1);
     expect(calls[0]!.title).toBe('sukarfleet: 3 fault updates');
     expect(calls[0]!.urgency).toBe('critical');
-    expect(calls[0]!.body).toContain('boom-a');
+    expect(calls[0]!.body).toContain('beta');
     expect(calls[0]!.body).toContain('wedged');
     expect(calls[0]!.body).toContain('clock not vetted');
   });
@@ -734,10 +713,8 @@ describe('Health.evaluate: notification coalescing (P5) + notifications.os knob'
     const { calls, notifier } = fakeNotifier();
     const health = new Health(cfg, notifier);
     const self = healthySelf();
-    const longMsg = 'x'.repeat(120);
-    for (let i = 0; i < 10; i++) {
-      self.repos[`repo${i}`] = { lastSyncOkMs: t0, lastCommit: 'a', syncError: longMsg };
-    }
+    const machines = Array.from({ length: 10 }, (_, i) => `machine${i}-${'x'.repeat(60)}`);
+    self.admin = mismatch(...machines);
 
     await health.evaluate(t0, self, []);
 
@@ -746,8 +723,8 @@ describe('Health.evaluate: notification coalescing (P5) + notifications.os knob'
     expect(calls[0]!.body.length).toBe(800);
     // Truncation is a plain .slice(0, 800) of the joined, per-item-labeled string -- verify the
     // exact byte-for-byte cap behavior, not just the length.
-    const expectedFull = Object.keys(self.repos)
-      .map((repoName) => `sync error: ${repoName}: sync error — ${longMsg}`)
+    const expectedFull = machines
+      .map((m) => `admin host key mismatch: ${m}: admin host key does not match the pinned one`)
       .join('; ');
     expect(calls[0]!.body).toBe(expectedFull.slice(0, 800));
   });
@@ -757,13 +734,13 @@ describe('Health.evaluate: notification coalescing (P5) + notifications.os knob'
     const { calls, notifier } = fakeNotifier();
     const health = new Health(cfg, notifier);
     const self = healthySelf();
-    self.repos.repoA = { lastSyncOkMs: t0, lastCommit: 'a', syncError: 'boom' };
+    self.admin = mismatch('beta');
 
     await health.evaluate(t0, self, []);
 
     expect(calls.length).toBe(1);
-    expect(calls[0]!.title).toBe('sukarfleet: sync error');
-    expect(calls[0]!.body).toBe('repoA: sync error — boom');
+    expect(calls[0]!.title).toBe('sukarfleet: admin host key mismatch');
+    expect(calls[0]!.body).toBe('beta: admin host key does not match the pinned one');
   });
 
   test('notifications.os:false suppresses every OS notification, even multi-fault ticks', async () => {
@@ -772,7 +749,7 @@ describe('Health.evaluate: notification coalescing (P5) + notifications.os knob'
     const { calls, notifier } = fakeNotifier();
     const health = new Health(cfg, notifier);
     const self = healthySelf();
-    self.repos.repoA = { lastSyncOkMs: t0, lastCommit: 'a', syncError: 'boom' };
+    self.admin = mismatch('beta');
     self.transportWedged = true;
 
     await health.evaluate(t0, self, []);
@@ -782,7 +759,7 @@ describe('Health.evaluate: notification coalescing (P5) + notifications.os knob'
     // underneath (what a client like the tray app polls instead) has to keep transitioning and
     // persisting exactly as if notifications were on.
     const state = await health.getState();
-    expect(state.faults.map((f) => f.key).sort()).toEqual(['self-sync-error:repoA', 'transport-wedged']);
+    expect(state.faults.map((f) => f.key).sort()).toEqual(['admin-hostkey-mismatch:beta', 'transport-wedged']);
     expect(state.faults.find((f) => f.key === 'transport-wedged')!.urgency).toBe('critical');
 
     // A second evaluate() with the faults cleared must still walk the 'recovered' branch: the
@@ -800,13 +777,12 @@ describe('Health.evaluate: notification coalescing (P5) + notifications.os knob'
     const health = new Health(cfg, notifier);
 
     const self = healthySelf();
-    self.repos.repoA = { lastSyncOkMs: t0, lastCommit: 'abc', syncError: 'boom' };
+    self.admin = mismatch('beta');
     await health.evaluate(t0, self, []);
     expect(calls.length).toBe(1);
 
     const next = healthySelf();
-    next.repos.repoA = { lastSyncOkMs: t0 + 60000, lastCommit: 'abc', syncError: null }; // clears
-    next.transportWedged = true; // new fault, same tick
+    next.transportWedged = true; // new fault, in the tick that clears the mismatch
     await health.evaluate(t0 + 60000, next, []);
 
     expect(calls.length).toBe(2);

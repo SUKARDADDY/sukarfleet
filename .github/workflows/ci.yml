@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 name: CI
 
+# A push to a pull request's branch is checked once, as the pull request. A branch without one gets no
+# check. main and tags always do.
 on:
   push:
+    branches: [main]
+    tags: ['**']
   pull_request:
 
 jobs:

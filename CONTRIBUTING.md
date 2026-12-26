@@ -37,8 +37,8 @@ that its directory implies.
   acceptable evidence: they have already produced confidently wrong answers on
   real hardware.
 - **Failures are honest.** A backend that cannot work on a platform should
-  refuse with a clear message. Sync must keep working when the admin lane
-  cannot.
+  refuse with a clear message. The rest of the daemon must keep working when the
+  admin lane cannot.
 - **No personal data.** No machine names, mesh addresses, hostnames, or network
   layout in committed files — including fixtures. Use the synthetic identities
   the freeze fixtures already establish.

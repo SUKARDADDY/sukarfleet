@@ -15,21 +15,12 @@
       "nodePort": 7710,
       "online": false,
       "lastSeenMs": 1700000000000,
-      "syncStale": true,
       "paired": true,
       "sshHost": null,
       "sshFallbackHost": null
     }
   ],
-  "repos": [
-    {
-      "name": "example-repo",
-      "path": "/data/example-repo",
-      "lastSyncOkMs": 1700000500000,
-      "lastCommit": "0000000000000000000000000000000000000000",
-      "syncError": null
-    }
-  ],
+  "repos": [],
   "faults": [
     {
       "key": "peer-offline:beta",

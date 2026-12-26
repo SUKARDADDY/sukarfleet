@@ -99,8 +99,8 @@ Root: HKLM; Subkey: "Software\sukarfleet"; ValueType: string; ValueName: "Shared
 ;
 ; The exit code comes from PrepareToInstall in [Code] instead. It runs before the first file is
 ; copied and takes every refusal that can be known that early: no mesh address, no network
-; secret, git missing, a per-user node nobody asked to adopt, an adoption whose repositories are
-; dirty or whose moves collide. It hands the reason back as a string, Setup logs it, shows it in
+; secret, git missing, a per-user node nobody asked to adopt, an adoption whose SSH key cannot be
+; read. It hands the reason back as a string, Setup logs it, shows it in
 ; that same suppressible box, installs nothing and exits 7 -- "The Preparing to Install stage
 ; determined that Setup cannot proceed", help topic "Setup Exit Codes".
 ;
@@ -326,15 +326,15 @@ begin
 
   PageShared := CreateInputQueryPage(PageSecret.ID,
     'Shared root',
-    'Where the synced repositories live',
-    'A machine-wide node runs as a service and cannot reach into anyone''s profile, so the repositories it syncs live in one directory every account on this machine can write in.');
+    'A folder every account on this machine can write in',
+    'The machine-wide install creates this folder. The node keeps nothing in it, and it stays when you uninstall.');
   PageShared.Add('Shared root:', False);
   PageShared.Values[0] := ParamValue('SHAREDROOT', 'C:\AI_Agent');
 
   PageAdopt := CreateInputOptionPage(PageShared.ID,
     'An existing node',
     'This machine already runs sukarfleet for one account',
-    'One identity per PC. Adopting moves that node''s identity, config, state and repositories into the machine-wide install, so the fleet keeps seeing one machine rather than two. Its repositories move into the shared root, with a junction left where they were, except any that sit inside a dot-directory of the profile: those stay where they are and are made reachable in place. Without this the install refuses.',
+    'One identity per PC. Adopting moves that node''s identity, config and state into the machine-wide install, so the fleet keeps seeing one machine rather than two. Repositories stay where they are. Without this the install refuses.',
     False, False);
   PageAdopt.Add('Adopt the node that is installed for one account');
   PageAdopt.Values[0] := True;
@@ -932,8 +932,7 @@ end;
 
 // The refusal, and everything printed after it, as one string. Write-Die's line is
 // "[machine] t+Ns  ERROR: <sentence>", and a refusal that shows its evidence prints that
-// evidence underneath: the dirty-repository refusal follows its sentence with up to ten
-// indented porcelain lines. Reading the last few lines of the log therefore came back holding
+// evidence underneath, as indented lines. Reading the last few lines of the log therefore came back holding
 // the file paths and none of the reason. The block is cut at the LAST "ERROR:" line instead and
 // runs to the end of what the script printed, capped so a long one cannot fill the box. A log
 // with no such line at all fell over some other way, and its last few lines are the only thing

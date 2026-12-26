@@ -774,13 +774,12 @@ export class ClockSentinel {
 
   // Asks the platform's own time client, through the seam in platform.ts. The probe never throws:
   // an absent or failing client is 'unknown', which is not vetted but is a different fact from a
-  // clock the client says is wrong. Only 'synced' vets, so Windows and macOS run the daemon,
-  // gossip and sync what they can, and hold auto-commit with the reason on the record.
+  // clock the client says is wrong. Only 'synced' vets; anything else is reported as a fault.
   async vet(): Promise<boolean> {
     const runner = this.deps.runner ?? run;
     const probe = clockSyncProbeFor(this.deps.platform ?? currentPlatform());
     const state = await probe.probe((argv, opts) => runner(argv, { timeoutMs: opts?.timeoutMs ?? 10000 }));
-    // One line per transition, not one per poll: vet() re-runs on every sync cycle while the clock
+    // One line per transition, not one per poll: vet() re-runs on every transport poll while the clock
     // is unvetted, and a warning repeated every two minutes is how a real signal gets ignored.
     if (state !== this.lastClockState) {
       if (state !== 'synced') {
@@ -830,8 +829,7 @@ export class ClockSentinel {
 
   // Full resume pipeline: un-vet, re-poll the transport, republish the
   // endpoint file, re-vet the clock, and restart the transport if it came
-  // back wedged. Auto-commits and merges must gate on isClockVetted(), not
-  // on this method having run — callers (syncer) hold on their own.
+  // back wedged.
   async resumeSequence(nowMs: number): Promise<void> {
     this.vetted = false;
     if (this.deps.pollTransport) await this.deps.pollTransport(nowMs);

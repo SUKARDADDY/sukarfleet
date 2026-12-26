@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// MCP-owned SSH access for machines that do not run a node. This registry never enters gossip,
-// pairing, or the syncer. The existing agent-origin switch gates every mutation and command.
+// MCP-owned SSH access for machines that do not run a node. This registry never enters gossip or
+// pairing. The existing agent-origin switch gates every mutation and command.
 import { randomUUID } from 'node:crypto';
 import { stat } from 'node:fs/promises';
 import { expandHome, patchConfig, validateAccessTarget } from './config';
@@ -118,7 +118,6 @@ export class AccessOnly {
       return text({ origin: this.deps.cfg.machine, machines: (this.deps.cfg.accessTargets ?? []).map((t) => ({
         name: t.name, host: t.host, port: t.port, user: t.user, platform: t.platform,
         mode: this.deps.cfg.peers.some((p) => p.name === t.name) ? 'ssh-access' : 'access-only',
-        sync: this.deps.cfg.peers.some((p) => p.name === t.name),
       })) });
     }
     const runId = randomUUID();
@@ -147,8 +146,8 @@ export class AccessOnly {
         });
         this.deps.cfg.accessTargets = saved.accessTargets;
         await this.deps.auditAppend('access-register-completed', { runId, machine: target.name });
-        const sync = this.deps.cfg.peers.some((p) => p.name === target.name);
-        return text({ runId, machine: target.name, registered: true, mode: sync ? 'ssh-access' : 'access-only', sync });
+        const fullNode = this.deps.cfg.peers.some((p) => p.name === target.name);
+        return text({ runId, machine: target.name, registered: true, mode: fullNode ? 'ssh-access' : 'access-only' });
       }
       const target = this.target(args.machine);
       const screenshot = name === 'fleet.screenshot';

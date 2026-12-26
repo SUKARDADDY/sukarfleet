@@ -652,8 +652,8 @@ export class SshAdmin {
       exitCode: outcome.exitCode ?? null,
       durationMs: outcome.durationMs ?? this.now() - view.startedMs,
       transport: outcome.transport ?? null,
-      // Byte counts only, never content: the audit union file is replicated to every machine and
-      // pushed to GitHub, so command output is exactly the sink a captured secret leaks through.
+      // Byte counts only, never content: the audit log is readable over MCP and gets copied around,
+      // so command output is exactly the sink a captured secret leaks through.
       stdoutBytes: Buffer.byteLength(outcome.stdout ?? '', 'utf8'),
       stderrBytes: Buffer.byteLength(outcome.stderr ?? '', 'utf8'),
       truncated: outcome.truncated ?? false,
@@ -683,7 +683,7 @@ export class SshAdmin {
   // A run against this machine skips ssh entirely but goes through the SAME target-leg gates a
   // remote call would hit, so `acceptIncoming:false` means the same thing in both directions.
   // Only the origin pair of audit entries is written here: a local run has one machine, and a
-  // second completed entry from the "target" would show up in the union file as a duplicate leg.
+  // second completed entry from the "target" would show up in the log as a duplicate leg.
   private async executeSelf(
     view: AdminRunView,
     req: AdminRunRequest,

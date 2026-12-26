@@ -22,7 +22,7 @@
 # What it deliberately does NOT do: write anything into your home directory,
 # create a user, touch your SSH configuration, install a privileged helper, or
 # enable a firewall that was not already running. The daemon itself runs
-# unprivileged and never needs root to sync; the sudoers grant exists only so the
+# unprivileged and never needs root; the sudoers grant exists only so the
 # transport watchdog can restart a wedged mesh without waking a human.
 #
 # The admin lane does NOT use that grant. That lane authenticates with a stored

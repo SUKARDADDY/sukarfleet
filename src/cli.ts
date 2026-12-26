@@ -25,7 +25,6 @@ import type {
   FleetConfig,
   MachineKey,
   PeerView,
-  PresenceRepoStat,
 } from './types';
 import { ensureDir, log, nowMs, readJsonFile } from './util';
 // The admin lane's refusal copy lives in mcp.ts so the two agent-facing surfaces (MCP tools and
@@ -71,26 +70,13 @@ function indent(text: string, prefix: string): string {
     .join('\n');
 }
 
-function newestSyncOkMs(repos: Record<string, PresenceRepoStat> | undefined | null): number | null {
-  if (!repos) return null;
-  let max: number | null = null;
-  for (const stat of Object.values(repos)) {
-    if (stat && typeof stat.lastSyncOkMs === 'number') {
-      if (max === null || stat.lastSyncOkMs > max) max = stat.lastSyncOkMs;
-    }
-  }
-  return max;
-}
-
 // --- best-effort /status response shape (see header note) ---
 //
 // Mirrors node.ts's actual GET /status producer: machine/role/clockVetted/transport are
-// top-level fields, `self` nests only {repos, githubPushOkMs}, and `health` is node.ts's
+// top-level fields, `self` nests the flags, and `health` is node.ts's
 // (awaited) Health#getState() snapshot -- {faults, digestDate} -- not an `alarms` array.
 
-interface RawSelfRepos {
-  repos?: Record<string, PresenceRepoStat>;
-  githubPushOkMs?: Record<string, number | null>;
+interface RawSelf {
   flags?: string[];
 }
 
@@ -113,20 +99,18 @@ interface RawStatusResponse {
   role?: string;
   clockVetted?: boolean;
   transport?: unknown;
-  self?: RawSelfRepos;
+  self?: RawSelf;
   peers?: PeerView[];
   health?: RawHealth;
 }
 
-// Flattened view combining the top-level self fields with the nested repo/push stats, so the
+// Flattened view combining the top-level self fields with the nested ones, so the
 // pure render functions below don't need to know where node.ts happens to place each field.
 interface SelfView {
   machine?: string;
   role?: string;
   clockVetted?: boolean;
   transport?: unknown;
-  repos?: Record<string, PresenceRepoStat>;
-  githubPushOkMs?: Record<string, number | null>;
   flags?: string[];
 }
 
@@ -136,8 +120,6 @@ function buildSelfView(raw: RawStatusResponse): SelfView {
     role: raw.role,
     clockVetted: raw.clockVetted,
     transport: raw.transport,
-    repos: raw.self?.repos,
-    githubPushOkMs: raw.self?.githubPushOkMs,
     flags: raw.self?.flags,
   };
 }
@@ -162,7 +144,6 @@ async function fetchStatus(nodePort: number): Promise<RawStatusResponse | null> 
 
 interface CliDefaults {
   nodePort: number;
-  syncStaleMin: number;
   // admin.consoleTokenFile as configured, or undefined on a node that gates nothing.
   consoleTokenFile?: string;
 }
@@ -172,11 +153,10 @@ async function loadCliConfig(): Promise<CliDefaults> {
     const cfg = await loadConfig();
     return {
       nodePort: cfg.nodePort,
-      syncStaleMin: cfg.thresholds.syncStaleMin,
       ...(cfg.admin.consoleTokenFile ? { consoleTokenFile: cfg.admin.consoleTokenFile } : {}),
     };
   } catch {
-    return { nodePort: 7710, syncStaleMin: 30 };
+    return { nodePort: 7710 };
   }
 }
 
@@ -206,35 +186,16 @@ async function consoleAuthHeaders(tokenFile: string | undefined): Promise<Record
 interface FleetRow {
   machine: string;
   online: boolean;
-  warn: boolean;
-  syncedText: string;
   lastSeenText: string;
 }
 
-export function buildSelfRow(self: SelfView, nowMsVal: number, syncStaleMs: number): FleetRow {
+export function buildSelfRow(self: SelfView): FleetRow {
   const machine = typeof self.machine === 'string' && self.machine ? self.machine : 'self';
-  const newest = newestSyncOkMs(self.repos);
-  const ageMs = newest === null ? null : nowMsVal - newest;
-  const stale = newest === null || (ageMs !== null && ageMs > syncStaleMs);
-  return {
-    machine,
-    online: true,
-    warn: stale,
-    syncedText: humanizeAge(newest, nowMsVal) + (stale ? ' (stale)' : ''),
-    lastSeenText: 'now',
-  };
+  return { machine, online: true, lastSeenText: 'now' };
 }
 
 export function buildPeerRow(p: PeerView, nowMsVal: number): FleetRow {
-  const repos = p.lastEnvelope?.payload?.repos;
-  const newest = newestSyncOkMs(repos);
-  return {
-    machine: p.name,
-    online: p.online,
-    warn: p.online && p.syncStale,
-    syncedText: humanizeAge(newest, nowMsVal) + (p.syncStale ? ' (stale)' : ''),
-    lastSeenText: humanizeAge(p.lastSeenMs, nowMsVal),
-  };
+  return { machine: p.name, online: p.online, lastSeenText: humanizeAge(p.lastSeenMs, nowMsVal) };
 }
 
 function rowStatusText(r: FleetRow): string {
@@ -242,18 +203,16 @@ function rowStatusText(r: FleetRow): string {
 }
 
 function rowStatusColor(r: FleetRow): string {
-  if (!r.online) return ANSI.gray;
-  return r.warn ? ANSI.yellow : ANSI.green;
+  return r.online ? ANSI.green : ANSI.gray;
 }
 
 export function renderTable(rows: FleetRow[], colorEnabled: boolean): string {
-  const headers = ['MACHINE', 'STATUS', 'SYNCED', 'LAST SEEN'];
+  const headers = ['MACHINE', 'STATUS', 'LAST SEEN'];
   const statusTexts = rows.map(rowStatusText);
   const widths = [
     Math.max(headers[0]!.length, ...rows.map((r) => r.machine.length)),
     Math.max(headers[1]!.length, ...statusTexts.map((s) => s.length)),
-    Math.max(headers[2]!.length, ...rows.map((r) => r.syncedText.length)),
-    Math.max(headers[3]!.length, ...rows.map((r) => r.lastSeenText.length)),
+    Math.max(headers[2]!.length, ...rows.map((r) => r.lastSeenText.length)),
   ];
   const lines: string[] = [headers.map((h, i) => h.padEnd(widths[i]!)).join('  ')];
   rows.forEach((r, idx) => {
@@ -262,8 +221,7 @@ export function renderTable(rows: FleetRow[], colorEnabled: boolean): string {
       [
         r.machine.padEnd(widths[0]!),
         statusCell,
-        r.syncedText.padEnd(widths[2]!),
-        r.lastSeenText.padEnd(widths[3]!),
+        r.lastSeenText.padEnd(widths[2]!),
       ].join('  '),
     );
   });
@@ -271,7 +229,7 @@ export function renderTable(rows: FleetRow[], colorEnabled: boolean): string {
 }
 
 // `alarms` here are health.getState().faults (see RawFault) -- each fault's message already
-// names the affected repo/peer, so there is no separate machine field to prefix.
+// names the affected peer, so there is no separate machine field to prefix.
 export function buildAlarmLines(alarms: RawFault[], nowMsVal: number, colorEnabled: boolean): string[] {
   if (alarms.length === 0) {
     return [colorize(colorEnabled, ANSI.green, 'No active alarms.')];
@@ -283,28 +241,13 @@ export function buildAlarmLines(alarms: RawFault[], nowMsVal: number, colorEnabl
   });
 }
 
-export function buildSelfReport(self: SelfView, nowMsVal: number): string[] {
+export function buildSelfReport(self: SelfView): string[] {
   const lines: string[] = [];
   lines.push(`Machine: ${self.machine ?? 'unknown'}`);
   if (typeof self.role === 'string') lines.push(`Role: ${self.role}`);
   lines.push(`Clock vetted: ${self.clockVetted === undefined ? 'unknown' : self.clockVetted ? 'yes' : 'no'}`);
   lines.push('Transport:');
   lines.push(self.transport === undefined ? '  unknown' : indent(JSON.stringify(self.transport, null, 2), '  '));
-  lines.push('Repos:');
-  const repos = self.repos ?? {};
-  const names = Object.keys(repos).sort();
-  if (names.length === 0) {
-    lines.push('  (none configured)');
-  }
-  for (const name of names) {
-    const stat = repos[name]!;
-    lines.push(`  ${name}`);
-    lines.push(`    last sync ok: ${humanizeAge(stat.lastSyncOkMs, nowMsVal)}`);
-    lines.push(`    last commit: ${stat.lastCommit ?? 'none'}`);
-    lines.push(`    error: ${stat.syncError ?? 'none'}`);
-    const ghMs = self.githubPushOkMs?.[name];
-    lines.push(`    github push ok: ${ghMs === undefined ? 'unknown' : humanizeAge(ghMs, nowMsVal)}`);
-  }
   if (Array.isArray(self.flags) && self.flags.length > 0) {
     lines.push(`Flags: ${self.flags.join(', ')}`);
   }
@@ -316,17 +259,16 @@ export function buildSelfReport(self: SelfView, nowMsVal: number): string[] {
 const NOT_RUNNING_HINT = 'node not running (systemctl --user status sukarfleet)';
 
 async function cmdStatus(): Promise<number> {
-  const { nodePort, syncStaleMin } = await loadCliConfig();
+  const { nodePort } = await loadCliConfig();
   const raw = await fetchStatus(nodePort);
   if (raw === null) {
     console.error(NOT_RUNNING_HINT);
     return 2;
   }
   const nowMsVal = nowMs();
-  const syncStaleMs = syncStaleMin * 60000;
   const colorEnabled = isColorEnabled();
 
-  const rows: FleetRow[] = [buildSelfRow(buildSelfView(raw), nowMsVal, syncStaleMs)];
+  const rows: FleetRow[] = [buildSelfRow(buildSelfView(raw))];
   for (const p of raw.peers ?? []) rows.push(buildPeerRow(p, nowMsVal));
   const alarms = extractAlarms(raw);
 
@@ -335,7 +277,7 @@ async function cmdStatus(): Promise<number> {
   console.log('Alarms:');
   for (const line of buildAlarmLines(alarms, nowMsVal, colorEnabled)) console.log(line);
 
-  const faultCount = rows.filter((r) => !r.online || r.warn).length + alarms.length;
+  const faultCount = rows.filter((r) => !r.online).length + alarms.length;
   return faultCount > 0 ? 1 : 0;
 }
 
@@ -357,7 +299,7 @@ async function cmdSelf(): Promise<number> {
     console.error(NOT_RUNNING_HINT);
     return 2;
   }
-  for (const line of buildSelfReport(buildSelfView(raw), nowMs())) console.log(line);
+  for (const line of buildSelfReport(buildSelfView(raw))) console.log(line);
   return 0;
 }
 

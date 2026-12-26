@@ -223,22 +223,17 @@ describe('config', () => {
     expect(cfg.easytier.serviceName).toBe('easytier-fleet.service');
     expect(cfg.intervals).toEqual({
       gossipSec: 20,
-      syncSec: 120,
       watchdogSec: 120,
       transportPollSec: 30,
     });
     expect(cfg.thresholds).toEqual({
-      syncStaleMin: 30,
       alarmRepeatMin: 30,
       peerOfflineFactor: 3,
       peerOfflineAlarmMin: 720,
       clockSkewMaxMs: 5000,
       wedgePolls: 3,
-      staleGitLockMin: 10,
     });
     expect(cfg.peers).toEqual([]);
-    expect(cfg.repos).toEqual([]);
-    expect(cfg.unionPaths).toEqual([]);
   });
 
   test('configDir and stateDir respect SUKARFLEET_STATE / fall back to home', () => {
@@ -290,7 +285,7 @@ describe('config', () => {
       await atomicWrite(p, JSON.stringify({ machine: 'alpha', intervals: { gossipSec: 5 } }));
       const cfg = await loadConfig(p);
       expect(cfg.intervals.gossipSec).toBe(5);
-      expect(cfg.intervals.syncSec).toBe(120); // default preserved
+      expect(cfg.intervals.watchdogSec).toBe(120); // default preserved
     });
   });
 

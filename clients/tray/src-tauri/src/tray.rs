@@ -75,7 +75,6 @@ pub struct MenuModel {
     pub header: String,
     pub faults: Vec<String>,
     pub peers: Vec<String>,
-    pub repos: Vec<String>,
     pub unreachable: bool,
     pub console_url: String,
     pub summary: String,
@@ -110,7 +109,6 @@ pub fn init(app: &AppHandle) -> tauri::Result<()> {
         header: "sukarfleet — connecting…".into(),
         faults: vec![],
         peers: vec![],
-        repos: vec![],
         unreachable: false,
         console_url: String::new(),
         summary: String::new(),
@@ -186,13 +184,6 @@ fn build_menu(app: &AppHandle, m: &MenuModel) -> tauri::Result<Menu<Wry>> {
             let sub = Submenu::with_id(app, "peers", "Peers", true)?;
             for (i, p) in m.peers.iter().enumerate() {
                 sub.append(&MenuItem::with_id(app, format!("peer-{i}"), p, false, None::<&str>)?)?;
-            }
-            menu.append(&sub)?;
-        }
-        if !m.repos.is_empty() {
-            let sub = Submenu::with_id(app, "repos", "Repos", true)?;
-            for (i, r) in m.repos.iter().enumerate() {
-                sub.append(&MenuItem::with_id(app, format!("repo-{i}"), r, false, None::<&str>)?)?;
             }
             menu.append(&sub)?;
         }

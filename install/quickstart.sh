@@ -12,7 +12,7 @@
 # did not already own and says so.
 #
 # Deliberately machine-agnostic: identity comes from `hostname` and `$USER`, and
-# anything it cannot know (mesh address, role, repos, peers) is left at a safe
+# anything it cannot know (mesh address, role, peers) is left at a safe
 # default for the setup console to fill in. Nothing here is allowed to hardcode a
 # machine name: a fleet you cannot add a third machine to is not a fleet.
 #
@@ -481,9 +481,7 @@ else
   # peers[] is empty on purpose: peers arrive through console pairing, which
   # exchanges the mesh public key, the SSH public key and the SSH host keys in
   # both directions. There is no JWK left to hand-paste.
-  # repos[] is empty on purpose too: repo paths are machine-local and a wrong
-  # path here syncs the wrong tree. Add them in config.json once the machine is
-  # paired; every other key not written here comes from defaultConfig().
+  # Every other key not written here comes from defaultConfig().
   #
   # The admin lane ships OFF, matching defaultConfig() in src/config.ts and
   # SECURITY.md. A root-capable lane that is on before anybody asked for it is
@@ -496,8 +494,6 @@ else
   "nodePort": $NODE_PORT,
   "networkName": "sukarfleet",
   "peers": [],
-  "repos": [],
-  "unionPaths": ["workspace-manifest.json", "workspace-removals.json"],
   "admin": {
     "enabled": false,
     "acceptIncoming": true,
@@ -660,14 +656,13 @@ fi
 sctl --user daemon-reload || true
 sctl --user enable sukarfleet.service 2>/dev/null || \
   { [ "$DRY_RUN" = "1" ] || warn "systemctl --user enable failed -- starting anyway; the node will not come back after a reboot."; }
-# Restart discipline is not this script's to invent. docs/OPERATIONS.md requires a
-# graceful stop and a `git fsck` on every synced repo, because restarting mid-sync
-# is what corrupted repositories on this fleet before. So an upgrade run that
-# finds a live daemon WITH repos configured refuses to bounce it and asks for
-# --restart; a daemon with no repos has nothing to corrupt.
-# Asked of the JSON, not of a line: `"repos": [` and its first entry are on
-# different lines in anything json-formatted, and a grep that misses them would
-# silently restart a syncing daemon.
+# Versions up to 0.2 synced git repositories, and killing one of them in the
+# middle of a git step is what corrupted repositories on this fleet before. A
+# config that still lists repos is the sign that the running daemon may be one of
+# those, so an upgrade run that finds it refuses to bounce the daemon and asks for
+# --restart. Asked of the JSON, not of a line: `"repos": [` and its first entry
+# are on different lines in anything json-formatted, and a grep that misses them
+# would silently restart a syncing daemon.
 REPOS_CONFIGURED=0
 if [ "$DRY_RUN" != "1" ] && [ -x "$BUN_BIN" ]; then
   # shellcheck disable=SC2016
@@ -689,8 +684,8 @@ if [ "$DO_RESTART" = "1" ]; then
   log "restarted sukarfleet.service"
 elif [ "$DAEMON_LIVE" = "1" ] && [ "$REPOS_CONFIGURED" = "1" ]; then
   log "sukarfleet.service is already running and this machine has repos configured -- not restarting it."
-  note "  Restarting mid-sync is how repositories get corrupted (docs/OPERATIONS.md). The unit on disk"
-  note "  is up to date; when you are ready, re-run with --restart, or:"
+  note "  A version up to 0.2 may be in the middle of a git sync (docs/OPERATIONS.md, upgrading from 0.2)."
+  note "  The unit on disk is up to date; when you are ready, re-run with --restart, or:"
   note "      systemctl --user restart sukarfleet.service"
 elif [ "$DAEMON_LIVE" = "1" ]; then
   sctl --user restart sukarfleet.service || true

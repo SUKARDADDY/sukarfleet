@@ -75,7 +75,7 @@ export async function initializeMacNode(args: Record<string, unknown>): Promise<
     try { await file.writeFile(JSON.stringify(cfg, null, 2) + '\n'); } finally { await file.close(); }
     await loadConfig(configPath);
   } catch (error) { await unlink(plist); throw error; }
-  return { installed: true, machine: cfg.machine, configPath, plist, repos: [], meshUnchanged: true };
+  return { installed: true, machine: cfg.machine, configPath, plist, meshUnchanged: true };
 }
 
 if (import.meta.main) {

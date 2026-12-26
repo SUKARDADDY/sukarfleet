@@ -32,8 +32,6 @@ interface PeerCfg {
 interface Cfg {
   machine: string;
   peers: PeerCfg[];
-  repos: { name: string; path: string }[];
-  unionPaths: string[];
 }
 
 const cfg = readJson<Cfg>(CONFIG);
@@ -52,23 +50,17 @@ interface LastSeen {
 const lastSeen = readJson<LastSeen>(join(STATE, 'last-seen.json')) ?? {};
 const gossipEnvelopes = Object.values(lastSeen).map((e) => e.envelope);
 
-// --- real audit entries, from the replicated union file ----------------------
+// --- real audit entries, from this machine's own log -------------------------
 const auditEntries: Record<string, unknown>[] = [];
-const unionName = cfg.unionPaths.find((p) => p.includes('audit'));
-if (unionName) {
-  for (const repo of cfg.repos) {
-    const p = join(repo.path, unionName);
-    if (!existsSync(p)) continue;
-    for (const line of readFileSync(p, 'utf8').split('\n')) {
-      const t = line.trim();
-      if (!t || t.startsWith('<<<') || t.startsWith('===') || t.startsWith('>>>')) continue;
-      try {
-        auditEntries.push(JSON.parse(t) as Record<string, unknown>);
-      } catch {
-        /* a conflicted union file can hold partial lines; skip them */
-      }
+const auditLog = join(STATE, 'audit-log.jsonl');
+if (existsSync(auditLog)) {
+  for (const line of readFileSync(auditLog, 'utf8').split('\n')) {
+    if (!line.trim()) continue;
+    try {
+      auditEntries.push(JSON.parse(line) as Record<string, unknown>);
+    } catch {
+      /* a crash can leave an unreadable region; the daemon reports it, this check skips it */
     }
-    break;
   }
 }
 

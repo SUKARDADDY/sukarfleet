@@ -221,22 +221,11 @@ export class Gossip {
 
   getPeerViews(nowMsArg: number): PeerView[] {
     const onlineWindowMs = this.cfg.intervals.gossipSec * 1000 * this.cfg.thresholds.peerOfflineFactor;
-    const staleWindowMs = this.cfg.thresholds.syncStaleMin * 60 * 1000;
     return this.cfg.peers.map((peer) => {
       const entry = this.lastSeen.get(peer.name) ?? null;
       const lastSeenMs = entry ? entry.atMs : null;
       const online = lastSeenMs !== null && nowMsArg - lastSeenMs <= onlineWindowMs;
-
-      let syncStale = true;
-      if (entry) {
-        const repoStats = Object.values(entry.envelope.payload.repos);
-        syncStale =
-          repoStats.length > 0
-            ? repoStats.some((r) => r.lastSyncOkMs === null || nowMsArg - r.lastSyncOkMs > staleWindowMs)
-            : false;
-      }
-
-      return { name: peer.name, lastSeenMs, lastEnvelope: entry ? entry.envelope : null, online, syncStale };
+      return { name: peer.name, lastSeenMs, lastEnvelope: entry ? entry.envelope : null, online };
     });
   }
 

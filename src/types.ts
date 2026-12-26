@@ -22,7 +22,7 @@ export interface PeerConfig {
   sshPublicKey?: string | null;
 }
 
-// Access-only targets use a pinned SSH account without running a node or syncing repositories.
+// Access-only targets use a pinned SSH account without running a node.
 // These paths belong to the originating machine. Private keys never leave it.
 export interface AccessTargetConfig {
   name: string;
@@ -37,13 +37,6 @@ export interface AccessTargetConfig {
   screenshotCommand?: string[];
 }
 
-export interface RepoConfig {
-  name: string;
-  path: string;
-  peerOnly?: boolean; // Native peer sync without pushing branches or derived main to origin.
-  postMerge?: string[][]; // argv arrays run after successful merge
-}
-
 export interface FleetConfig {
   machine: string;
   role: 'anchor' | 'roamer';
@@ -52,8 +45,6 @@ export interface FleetConfig {
   networkName: string;
   peers: PeerConfig[];
   accessTargets?: AccessTargetConfig[];
-  repos: RepoConfig[];
-  unionPaths: string[];
   easytier: {
     rpcAddr: string;
     serviceName: string;
@@ -78,12 +69,10 @@ export interface FleetConfig {
   mcpPort: number;
   intervals: {
     gossipSec: number;
-    syncSec: number;
     watchdogSec: number;
     transportPollSec: number;
   };
   thresholds: {
-    syncStaleMin: number;
     alarmRepeatMin: number;
     peerOfflineFactor: number;
     // How long a peer must stay out of contact before its absence is a FAULT, as opposed to a
@@ -95,26 +84,19 @@ export interface FleetConfig {
     peerOfflineAlarmMin: number;
     clockSkewMaxMs: number;
     wedgePolls: number;
-    // How long a git lock file in a synced repo must sit unwritten before the sync cycle considers
-    // it possibly orphaned (see gitlocks.ts). Age only nominates a lock; it is removed only when no
-    // live process can still own it, so this is a floor on how soon a crash's leftover is cleared,
-    // not a timeout imposed on anybody's git.
-    staleGitLockMin: number;
   };
   // SSH admin lane. Deliberately FLAT -- no nested `thresholds` object -- so mergeDefaults stays
   // one line and the top-level `thresholds` shape is untouched. See AdminConfig below.
   admin: AdminConfig;
 }
 
-export interface PresenceRepoStat {
-  lastSyncOkMs: number | null;
-  lastCommit: string | null;
-  syncError: string | null;
-}
-
 export interface PresencePayload {
-  repos: Record<string, PresenceRepoStat>;
-  githubPushOkMs: Record<string, number | null>;
+  // Always empty. Up to 0.2 these two carried the state of a Git sync lane that no longer exists.
+  // They stay on the wire because a 0.2 node calls `Object.values(payload.repos)` on every envelope
+  // it holds when it builds its peer table. Without the field that throws, and takes that node's
+  // status and health checks down with it.
+  repos: Record<string, never>;
+  githubPushOkMs: Record<string, never>;
   clockMs: number;
   flags: string[];
 }
@@ -133,7 +115,6 @@ export interface PeerView {
   lastSeenMs: number | null;
   lastEnvelope: GossipEnvelope | null;
   online: boolean;
-  syncStale: boolean;
 }
 
 export interface EndpointFile {
@@ -205,16 +186,6 @@ export interface AdminConfig {
   knownHostsPath: string;
   authorizedKeysPath: string;
   secretsDir: string;
-  // Name of the ONE repo the shared audit union file is flushed into. Must be an adopted repo
-  // whose postMerge regenerates that file (see node.ts's resolveAuditRepo). Null/absent means "do
-  // not flush at all": the audit log still accumulates locally, it is simply not shared over git.
-  // There is deliberately no silent default -- flushing a per-machine, divergent-by-construction
-  // file into a repo with no regenerator wedges that repo's sync loop permanently on the first
-  // add/add conflict.
-  //
-  // This lives on the admin lane because the entries it carries are admin-run records. It was
-  // previously nested in the exec block; config.ts migrates the old location on load.
-  auditRepo?: string | null;
   // Who may DRIVE the lane, as opposed to whether the lane exists at all (`enabled`). These are
   // two different risks and conflating them is what makes the security story hard to tell:
   // turning the lane on grants the OPERATOR remote admin; letting the AGENT drive it is this
@@ -400,18 +371,9 @@ export interface UiPeerView {
   nodePort: number;
   online: boolean;
   lastSeenMs: number | null;
-  syncStale: boolean;
   paired: boolean; // a peer with no enrolled publicKeyJwk is configured but not yet paired
   sshHost: string | null;
   sshFallbackHost: string | null;
-}
-
-export interface UiRepoView {
-  name: string;
-  path: string;
-  lastSyncOkMs: number | null;
-  lastCommit: string | null;
-  syncError: string | null;
 }
 
 // Flattened FaultSnapshot (health.ts). Restated with plain strings so types.ts stays free of
@@ -479,7 +441,8 @@ export interface UiState {
   nowMs: number;
   self: UiSelfView;
   peers: UiPeerView[];
-  repos: UiRepoView[];
+  // Always empty, and kept: the tray apps shipped up to 0.2 call `repos.map` on it.
+  repos: never[];
   faults: UiFaultView[];
   admin: UiAdminLaneView;
   setup: UiSetupState;

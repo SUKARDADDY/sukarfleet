@@ -67,8 +67,8 @@ run time. Its only development dependencies are TypeScript and Bun's type defini
 | Component | Licence | How it is used |
 |---|---|---|
 | **Bun** | MIT | The runtime. Fetched by `install/quickstart.sh` from its own installer if the machine does not already have it. |
-| **git** | GPL-2.0-only | Invoked. Sync is real git: commits, merges, remotes. |
-| **OpenSSH** | BSD-style (permissive) | Invoked. The admin lane's transport, and the sync transport between paired machines. |
+| **git** | GPL-2.0-only | Invoked. The installer clones and updates the checkout with it. |
+| **OpenSSH** | BSD-style (permissive) | Invoked. The admin lane's transport. |
 | **systemd** (`systemctl`, `systemd-creds`) | LGPL-2.1-or-later | Invoked. Service control on Linux, and credential sealing for the admin lane. |
 | **glib / GDBus** (`gdbus`) | LGPL-2.1-or-later | Invoked. Desktop notifications on Linux. |
 | **EasyTier** | LGPL-3.0 | Fetched and installed by the installer, run as a separate service. See above. |

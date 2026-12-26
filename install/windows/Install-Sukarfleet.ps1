@@ -28,7 +28,7 @@
 
   1. The admin lane cannot elevate here. Its whole design is "pipe one password line to a tool
      that reads stdin", and Windows has no such tool. See docs/PLATFORMS.md. This installer
-     writes admin.enabled = false and leaves it there. Sync is unaffected. Drive admin from a
+     writes admin.enabled = false and leaves it there. Drive admin from a
      Linux machine.
 
   2. NTFS carries ACLs, not POSIX mode bits, so the daemon's store-privacy probe will report
@@ -68,10 +68,6 @@ param(
   [string] $Source = '',
   # Where the node runs from. Only used when -Source is a zip or a foreign directory.
   [string] $InstallRoot = "$env:LOCALAPPDATA\sukarfleet\app",
-  # Repos to sync, as name=path. Deliberately empty by default: a repo path is machine-local
-  # and a wrong one here syncs the wrong tree.
-  [string[]] $Repo = @(),
-
   # --- the native tray console ---
   # A desktop machine gets a tray icon and a console window; without it the console is
   # the daemon's web GUI in a browser. Skipping it costs nothing but the icon.
@@ -745,7 +741,7 @@ function Invoke-ElevatedStage {
 
   Write-Step 'this stage installs the mesh transport and nothing else. It does not touch your home directory, create a user, or install a privileged helper.'
 
-  # --- NTFS long paths. node_modules under a synced workspace goes past 260 characters and
+  # --- NTFS long paths. node_modules under a checkout goes past 260 characters and
   #     git fails with a confusing "Filename too long" that looks like repo corruption.
   $fsKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem'
   try {
@@ -944,7 +940,7 @@ function Invoke-ElevatedStage {
   }
 
   # The node's own port, scoped to the mesh subnet rather than to a program. Peers reach this
-  # machine at <meshIp>:<nodePort> for gossip, git-over-HTTP sync and /pair/hello, and Windows
+  # machine at <meshIp>:<nodePort> for gossip and /pair/hello, and Windows
   # Firewall filters the TUN adapter like any other. Without this rule the machine joins the mesh,
   # answers nothing, and looks like a network problem -- which nobody is watching for on a
   # one-click install.
@@ -982,7 +978,7 @@ function Invoke-ElevatedStage {
     [void] (Invoke-Native -Exe 'w32tm.exe' -Arguments @('/resync'))
     Write-Step 'time service is running; asked it to resync so the daemon will vet the clock'
   } catch {
-    Write-Warn "could not start the Windows time service: $($_.Exception.Message). The node will report its clock as unvetted and hold auto-commit until the time service runs."
+    Write-Warn "could not start the Windows time service: $($_.Exception.Message). The node will report its clock as unvetted until the time service runs."
   }
 
   Start-Sleep -Seconds 2
@@ -1153,19 +1149,6 @@ function Invoke-UserStage {
   if (-not (Test-Path -LiteralPath $SshDir)) { [void] (New-Item -ItemType Directory -Force -Path $SshDir) }
 
   # --- 3. config.json -------------------------------------------------------
-  $repos = @()
-  foreach ($r in $Repo) {
-    $i = $r.IndexOf('=')
-    if ($i -lt 1) { Write-Die "-Repo wants name=path, got '$r'" }
-    $rname = $r.Substring(0, $i)
-    $rpath = $r.Substring($i + 1)
-    if (-not (Test-Path -LiteralPath (Join-Path $rpath '.git'))) {
-      Write-Die "-Repo $rname points at $rpath, which is not a git repository. Clone it there first; the daemon syncs repos, it does not create them."
-    }
-    Initialize-SyncedRepo -Path $rpath
-    $repos += [ordered]@{ name = $rname; path = $rpath }
-  }
-
   if (Test-Path -LiteralPath $ConfigFile) {
     Update-ExistingConfig
   } else {
@@ -1181,8 +1164,6 @@ function Invoke-UserStage {
       nodePort    = $NodePort
       networkName = $NetworkName
       peers       = @()
-      repos       = $repos
-      unionPaths  = @('workspace-manifest.json', 'workspace-removals.json')
       easytier    = [ordered]@{
         rpcAddr     = $RpcAddr
         serviceName = $MeshServiceName        # a Windows service name, no .service suffix
@@ -1200,7 +1181,7 @@ function Invoke-UserStage {
     }
     Write-PrivateFile -Path $ConfigFile -Content ((ConvertTo-Json $cfg -Depth 8) + "`r`n")
     Write-Step "wrote $ConfigFile (machine=$MachineName role=$Role meshIp=$(if ($MeshIp) { $MeshIp } else { '<unset>' }))"
-    Write-Note '  peers[] is empty by design; pair from the GUI. repos[] holds only what you passed with -Repo.'
+    Write-Note '  peers[] is empty by design; pair from the GUI.'
   }
 
   # --- 4. fleet SSH identity -----------------------------------------------
@@ -1367,30 +1348,6 @@ function Test-ConfigRoundTrip {
     if ($a -ne $b) { Write-Warn "the rewrite changed $k from $b entries to $a"; return $false }
   }
   return $true
-}
-
-# Windows defaults that quietly corrupt a repo shared with Linux machines.
-function Initialize-SyncedRepo {
-  param([Parameter(Mandatory)] [string] $Path)
-  # autocrlf rewrites every line ending in the working tree. On a tree the daemon commits from,
-  # that is a whole-repo diff on the first sync and a fight with the other machines forever.
-  & git -C $Path config core.autocrlf false
-  & git -C $Path config core.filemode false
-  & git -C $Path config core.longpaths true
-  # Symlinks check out as text files holding the target path unless Developer Mode is on. Git
-  # keeps mode 120000 in the index either way, so status stays clean, but anything that
-  # rewrites the file turns a symlink into a real file on every machine in the fleet.
-  & git -C $Path config core.symlinks true
-  $links = & git -C $Path ls-files -s
-  $linkCount = @($links | Where-Object { $_ -match '^120000' }).Count
-  if ($linkCount -gt 0) {
-    $dev = Get-Prop -Name 'AllowDevelopmentWithoutDevLicense' -Default 0 -Object (
-      Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock' -ErrorAction SilentlyContinue)
-    if ($dev -ne 1) {
-      Write-Warn "$Path tracks $linkCount symlink(s) and Developer Mode is off, so git checks them out as plain text files. Turn on Settings > System > For developers > Developer Mode and re-clone, or leave this repo off this machine."
-    }
-  }
-  Write-Step "prepared $Path for sync (autocrlf off, long paths on)"
 }
 
 function Register-NodeTask {
@@ -1636,9 +1593,7 @@ function Show-Banner {
   Write-Host '  Next, in this order:'
   Write-Host "    1. Confirm this machine can reach the fleet: ping the mesh address of a machine"
   Write-Host '       already in it. No mesh, no pairing.'
-  Write-Host '    2. Open the console and add the repos you want synced. Clone each one first; the'
-  Write-Host '       daemon syncs repositories, it does not create them.'
-  Write-Host '    3. Pair. Click Pair on a machine already in the fleet and type its code in here.'
+  Write-Host '    2. Pair. Open the console, click Pair on a machine already in the fleet and type its code in here.'
   Write-Host ''
   Write-Host '  Two things this machine cannot do, so you are not surprised later:'
   Write-Host '    - The admin lane is off and stays off. Windows has no sudo, and the lane pipes a'
@@ -1650,7 +1605,7 @@ function Show-Banner {
   }
   Write-Host ''
   Write-Host ''
-  Write-Host '  Sync, gossip, the GUI and MCP all work. See docs/PLATFORMS.md.'
+  Write-Host '  Gossip, pairing, the GUI and MCP all work. See docs/PLATFORMS.md.'
   Write-Host '  ------------------------------------------------------------------------'
   Write-Host ''
 }

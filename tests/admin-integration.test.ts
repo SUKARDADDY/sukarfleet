@@ -6,7 +6,7 @@
 // Everything a test box can actually have is real: real ed25519 fleet and host keys from ssh-keygen,
 // real authorized_keys/known_hosts/config.json writes through the real patchConfig, real HMAC pairing
 // over a real socket, real audit entries -- hash-chained from each machine's genesis forward --
-// verified by the real crossCheckAuditLog.
+// verified by the real checkEntries.
 //
 // Four things a test box cannot have, each substituted at a declared seam and nowhere else:
 //
@@ -33,7 +33,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
-import { AuditLog, crossCheckAuditLog } from '../src/audit';
+import { AuditLog, checkEntries } from '../src/audit';
 import { defaultConfig, patchConfig } from '../src/config';
 import { loadOrCreateMachineKey, writeSecretFile } from '../src/keys';
 import { Pairing } from '../src/pairing';
@@ -309,7 +309,7 @@ async function makeNode(machine: string, role: 'anchor' | 'roamer', meshIp: stri
     auditAppend: (kind, detail) => appendAs(ctx, kind, detail),
     peerView: (name): PeerView | null =>
       cfg.peers.some((p) => p.name === name)
-        ? { name, lastSeenMs: nowMs(), lastEnvelope: null, online: true, syncStale: false }
+        ? { name, lastSeenMs: nowMs(), lastEnvelope: null, online: true }
         : null,
     now: nowMs,
     runner: makeRunner(ctx),
@@ -377,8 +377,7 @@ async function captureResponse(ctx: NodeCtx, req: Request, res: Response): Promi
 
 // Mirrors node.ts's applyPeer step for step: config.json through patchConfig (which validates before
 // it writes), then the in-memory cfg.peers array every other consumer reads at call time, then the
-// two SSH trust files. The one omitted step is syncer.ensureFleetRemotes, which needs adopted git
-// repos this scenario has none of.
+// two SSH trust files.
 async function applyPeer(ctx: NodeCtx, bundle: PairBundle): Promise<void> {
   const merged = await patchConfig((raw) => {
     const peers = Array.isArray(raw.peers) ? [...(raw.peers as unknown[])] : [];
@@ -427,7 +426,6 @@ function uiDeps(ctx: NodeCtx): UiRoutesDeps {
           nodePort: p.nodePort,
           online: true,
           lastSeenMs: nowMs(),
-          syncStale: false,
           paired: p.publicKeyJwk !== null,
           sshHost: p.sshHost ?? null,
           sshFallbackHost: p.sshFallbackHost ?? null,
@@ -583,7 +581,7 @@ describe('pairing, driven through the GUI API', () => {
     expect(pairResult.ok).toBe(true);
     expect(pairResult.peer).toBe(ANCHOR);
 
-    // Live in memory on both sides -- gossip/gitserve/syncer read cfg.peers at call time, so this is
+    // Live in memory on both sides -- every consumer reads cfg.peers at call time, so this is
     // what "no restart needed" means.
     expect(anchor.cfg.peers.map((p) => p.name)).toEqual([ROAMER]);
     expect(roamer.cfg.peers.map((p) => p.name)).toEqual([ANCHOR]);
@@ -954,17 +952,12 @@ describe('what the audit log is allowed to contain', () => {
     }
   });
 
-  test('the union of both logs cross-checks clean', async () => {
-    // Everything both machines wrote, assembled the way the synced union file assembles it.
-    const entries = [...(await readAudit(anchor)), ...(await readAudit(roamer))];
-    const report = await crossCheckAuditLog(entries, {
-      nowMs: nowMs(),
-      publicKeyJwkByMachine: {
-        [ANCHOR]: anchor.key.publicKeyJwk,
-        [ROAMER]: roamer.key.publicKeyJwk,
-      },
-    });
-    expect(report.flags).toEqual([]);
+  test('both logs check clean, each against its own machine\'s key', async () => {
+    for (const node of [anchor, roamer]) {
+      const entries = await readAudit(node);
+      expect(entries.length).toBeGreaterThan(0);
+      expect(await checkEntries(entries, { publicKeyJwk: node.key.publicKeyJwk })).toEqual([]);
+    }
   });
 
   test('every completed run is matched by a requested leg on the origin', async () => {

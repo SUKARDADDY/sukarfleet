@@ -3,8 +3,8 @@
 # Uninstall-UserNode.ps1 -- what the per-user uninstaller runs before it removes its files.
 #
 # Stops and unregisters the scheduled task that starts this account's node, stops the tray and
-# removes its autostart value. Leaves the config, the machine key, the SSH key and the synced
-# repositories where they are: deleting them silently breaks the fleet's other machines, which
+# removes its autostart value. Leaves the config, the machine key, the SSH key and every
+# repository where they are: deleting them silently breaks the fleet's other machines, which
 # is not this script's call to make. Say what was left so nobody has to guess.
 #
 # Runs unelevated, as the account that installed. Nothing here needs more.
@@ -71,6 +71,6 @@ $shortcut = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\sukarf
 if (Test-Path -LiteralPath $shortcut) { Remove-Item -LiteralPath $shortcut -Force -ErrorAction SilentlyContinue }
 
 $stateDir = Join-Path $env:USERPROFILE '.local\state\sukarfleet'
-Write-Line "left in place: $configDir (identity and peers), $stateDir, the fleet SSH key under .ssh, and every synced repository."
+Write-Line "left in place: $configDir (identity and peers), $stateDir, the fleet SSH key under .ssh, and every repository on this machine."
 Write-Line 'the other machines in the fleet still list this one as a peer until you remove it there.'
 exit 0

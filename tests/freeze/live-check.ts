@@ -82,7 +82,7 @@ for (const env of cap.gossipEnvelopes) {
   report(ok, `${machine} seq ${String(env.seq)}`);
 }
 
-console.log('\nAudit entries (replicated union log, both machines)');
+console.log('\nAudit entries (from this machine\'s own log)');
 if (cap.auditEntries.length === 0) console.log('  (none captured)');
 const byMachine = new Map<string, number>();
 for (const entry of cap.auditEntries) {

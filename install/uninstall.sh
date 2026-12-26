@@ -11,7 +11,7 @@
 # than smuggled.
 #
 # What it deliberately LEAVES:
-#   - every synced repository, untouched
+#   - every repository on the machine, untouched
 #   - ~/.config/sukarfleet/config.json, so a reinstall recovers identity and peers
 #   - ~/.ssh/id_sukarfleet_ed25519 and its public half
 #   - ~/.ssh/authorized_keys, including marked peer lines

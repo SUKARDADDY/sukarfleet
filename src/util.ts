@@ -7,12 +7,6 @@ import { dirname, join } from 'node:path';
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 
-// Leads a PresenceRepoStat.syncError that is a note, not an error: the sync cycle is waiting on
-// something a person is in the middle of (a held lock, an unfinished merge) and has been for a
-// while. syncer.ts writes it; health.ts shows the text and raises no fault for it. Lives here
-// because both import util and neither should import the other.
-export const SYNC_DEFERRED_PREFIX = 'deferred: ';
-
 export function log(level: LogLevel, msg: string, extra?: object): void {
   const line = canonicalJson({ ts: new Date().toISOString(), level, msg, ...(extra ?? {}) });
   // eslint-disable-next-line no-console
@@ -34,18 +28,6 @@ export interface RunOptions {
   // Retain a separate bounded stderr suffix for transport completion records, even when the
   // normal prefix capture is truncated. Does not change the returned stderr prefix.
   stderrTailBytes?: number;
-  // Called after THIS runner killed the child with SIGKILL and it died of it, before the result is
-  // returned -- either the timeout escalation below or drainChildren's last resort. SIGKILL is the
-  // one signal a child cannot clean up after: git removes its own .lock files on SIGTERM, and on
-  // SIGKILL leaves them for every later git call to trip over. The hook is how a caller that knows
-  // which repository the child was working in (syncer.ts) clears what it orphaned. `startedAtMs` is
-  // the wall clock read immediately before the spawn, so nothing the child created can predate it.
-  // A throw is logged and swallowed: cleanup must never turn a result into an exception.
-  afterKill?: (info: { startedAtMs: number }) => Promise<void>;
-  // Spawn even while drainChildren is refusing new children. Only for the probes the drain's own
-  // cleanup needs (gitlocks.ts asks lsof/tasklist whether a lock is still held); everything else is
-  // new work, and new work is exactly what a shutting-down daemon must stop starting.
-  evenWhileDraining?: boolean;
 }
 
 export interface RunResult {
@@ -71,7 +53,7 @@ const DEFAULT_RUN_TIMEOUT_MS = 60000;
 const DEFAULT_KILL_GRACE_MS = 5000;
 // After the direct child has exited, how long to wait for pipe EOF before
 // force-cancelling our readers. EOF requires every holder of the write end to
-// close it — an orphaned grandchild (git-remote-http) can hold it forever.
+// close it — an orphaned grandchild (an ssh multiplexer, a tool's helper) can hold it forever.
 const PIPE_DRAIN_GRACE_MS = 2000;
 
 function unrefTimer(t: ReturnType<typeof setTimeout>): void {
@@ -152,8 +134,7 @@ function collectBytes(
 }
 
 // Every child runBytes has spawned and not yet finished with, so a shutting-down daemon can wait for
-// them instead of exiting over them (see drainChildren). An entry leaves the set only after its
-// afterKill hook has run, which is what lets the drain's last step wait for that cleanup too.
+// them instead of exiting over them (see drainChildren).
 interface LiveChild {
   pid: number;
   terminate(): void;
@@ -181,17 +162,16 @@ function whenNoChildren(): Promise<void> {
 }
 
 // Bounded subprocess runner: every await in here has a hard upper bound.
-// History: the sync loop once wedged for 8.5h inside the old run() — the git
-// parent was SIGTERMed on timeout, but `new Response(proc.stdout).text()`
-// waits for pipe EOF, and a hung git-remote-http grandchild (dead mesh TCP
-// connection) inherited the pipe's write end and never exited. Three guards:
+// History: a daemon loop once wedged for 8.5h inside the old run() — the child
+// was SIGTERMed on timeout, but `new Response(proc.stdout).text()` waits for
+// pipe EOF, and a hung grandchild (dead mesh TCP connection) inherited the
+// pipe's write end and never exited. Three guards:
 // (1) SIGTERM at timeoutMs, (2) SIGKILL at timeoutMs + killGraceMs (SIGTERM
 // can be ignored/blocked), (3) after the child exits, readers are cancelled
 // once a short drain grace passes, so grandchildren can't hold us on EOF.
-// A child that guard (2) kills gets opts.afterKill run over it before the result returns.
 export async function runBytes(argv: string[], opts: RunOptions = {}): Promise<RunBytesResult> {
   if (argv.length === 0) throw new Error('run: argv must not be empty');
-  if (refusingSpawns && !opts.evenWhileDraining) {
+  if (refusingSpawns) {
     return {
       code: RUN_REFUSED_SHUTTING_DOWN,
       stdout: new Uint8Array(0),
@@ -201,7 +181,6 @@ export async function runBytes(argv: string[], opts: RunOptions = {}): Promise<R
   const timeoutMs = opts.timeoutMs ?? DEFAULT_RUN_TIMEOUT_MS;
   const killGraceMs = opts.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
 
-  const startedAtMs = Date.now();
   const proc = Bun.spawn(argv, {
     cwd: opts.cwd,
     env: opts.env ? { ...process.env, ...opts.env } : process.env,
@@ -210,7 +189,6 @@ export async function runBytes(argv: string[], opts: RunOptions = {}): Promise<R
     stderr: 'pipe',
   });
 
-  let sentKill = false;
   const child: LiveChild = {
     pid: proc.pid,
     terminate: () => {
@@ -221,7 +199,6 @@ export async function runBytes(argv: string[], opts: RunOptions = {}): Promise<R
       }
     },
     forceKill: () => {
-      sentKill = true;
       try {
         proc.kill('SIGKILL');
       } catch {
@@ -272,17 +249,6 @@ export async function runBytes(argv: string[], opts: RunOptions = {}): Promise<R
     const [stdoutRes, stderrRes] = await Promise.all([out.done, err.done]);
     clearTimeout(drainTimer);
 
-    // Both conditions, not just the first: a child that exited on its own (or of the SIGTERM) in
-    // the instant before our SIGKILL landed released its own locks, and anything that now looks
-    // orphaned is somebody else's.
-    if (sentKill && proc.signalCode === 'SIGKILL' && opts.afterKill) {
-      try {
-        await opts.afterKill({ startedAtMs });
-      } catch (hookErr) {
-        log('error', 'run: cleanup after a SIGKILL failed', { argv0: argv[0], error: String(hookErr) });
-      }
-    }
-
     const result: RunBytesResult = {
       code: timedOut ? 124 : exitCode,
       stdout: stdoutRes.bytes,
@@ -307,7 +273,7 @@ export interface DrainOptions {
   settleMs: number;
   // After SIGTERM, how long a child gets to clean up and exit before SIGKILL.
   termGraceMs: number;
-  // After SIGKILL, how long to wait for the afterKill hooks to finish.
+  // After SIGKILL, how long to wait for the child to be reaped.
   killWaitMs: number;
 }
 
@@ -320,16 +286,13 @@ export interface DrainResult {
   abandoned: number;
 }
 
-// Stop a daemon's children without leaving their locks behind. Every await here is bounded by a
-// timer, never by the work it waits for, so a wedged await anywhere (a sync step stuck on a dead
+// Stop a daemon's children without cutting them off mid-write. Every await here is bounded by a
+// timer, never by the work it waits for, so a wedged await anywhere (a command stuck on a dead
 // socket, an HTTP fetch with no deadline) costs at most the bounds below and never hangs shutdown.
 //
-// Order matters. First patience: the in-flight work finishes the git step it is on and any steps
-// it still needs to leave the repo consistent (a merge that conflicted gets resolved or aborted),
-// with nothing killed. Only once that bound expires does the drain refuse to spawn anything new --
-// refusing earlier would cut a cycle between `git merge` and its `merge --abort`. Then SIGTERM,
-// which git answers by deleting its own lock files on the way out. SIGKILL is the last resort, and
-// the afterKill hooks clear the locks it orphans.
+// Order matters. First patience: the in-flight work finishes on its own, with nothing killed. Only
+// once that bound expires does the drain refuse to spawn anything new. Then SIGTERM, which gives a
+// child the chance to clean up after itself. SIGKILL is the last resort.
 //
 // Refusal stays on when this returns: the caller is about to exit, and a child started between
 // here and process.exit would be SIGKILLed by the service manager instead of drained.
@@ -358,12 +321,6 @@ export async function drainChildren(opts: DrainOptions): Promise<DrainResult> {
 // the rest of the suite can still spawn.
 export function allowChildSpawns(): void {
   refusingSpawns = false;
-}
-
-// The pids of the children running right now. gitlocks.ts exempts them from its "is any git
-// running" rule: they are this daemon's own sync steps, not somebody else's commit.
-export function liveChildPids(): number[] {
-  return [...liveChildren].map((c) => c.pid);
 }
 
 // How many children are running right now. For tests and diagnostics.

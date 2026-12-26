@@ -50,15 +50,15 @@ const audit: any[] = [
 function faults(now: number): unknown[] {
   if (scenario === 'degraded') {
     return [{
-      key: 'github-push-stale:example-repo', faultClass: 'github-push-stale',
-      message: 'example-repo GitHub push stale for 7h', urgency: 'normal', firstSeenMs: now - 7 * 3600_000,
+      key: 'admin-peer-unreachable:beta', faultClass: 'admin-peer-unreachable',
+      message: 'beta: admin lane unreachable', urgency: 'normal', firstSeenMs: now - 7 * 3600_000,
     }];
   }
   if (scenario === 'critical') {
     return [
       { key: 'peer-offline:beta', faultClass: 'peer-offline', message: 'beta: offline 14h', urgency: 'normal', firstSeenMs: now - 14 * 3600_000 },
-      { key: 'self-sync-error:example-repo', faultClass: 'self-sync-error', message: 'example-repo sync error: merge wedge', urgency: 'critical', firstSeenMs: now - 5 * 60_000 },
-      { key: 'github-push-stale:example-repo', faultClass: 'github-push-stale', message: 'example-repo GitHub push stale for 7h', urgency: 'normal', firstSeenMs: now - 7 * 3600_000 },
+      { key: 'transport-wedged', faultClass: 'transport-wedged', message: 'transport wedged — restart triggered', urgency: 'critical', firstSeenMs: now - 5 * 60_000 },
+      { key: 'clock-unvetted', faultClass: 'clock-unvetted', message: 'clock not vetted (NTP unsynced or suspend/resume jump detected)', urgency: 'low', firstSeenMs: now - 7 * 3600_000 },
     ];
   }
   return [];
@@ -70,8 +70,8 @@ function uiState(): unknown {
   return {
     v: 1, nowMs: now,
     self: { machine: identity.machine, role: identity.role, meshIp: identity.meshIp, nodePort: port, uptimeSec: (now / 1000 - uptimeBase) | 0 },
-    peers: [{ name: 'beta', meshIp: '192.0.2.2', nodePort: 7710, online: !bad, lastSeenMs: now - (bad ? 12 * 60_000 : 5_000), syncStale: bad, paired: true, sshHost: null, sshFallbackHost: null }],
-    repos: [{ name: 'example-repo', path: '/data/example-repo', lastSyncOkMs: now - 30_000, lastCommit: '0000000000000000000000000000000000000000', syncError: scenario === 'critical' ? 'merge wedge' : null }],
+    peers: [{ name: 'beta', meshIp: '192.0.2.2', nodePort: 7710, online: !bad, lastSeenMs: now - (bad ? 12 * 60_000 : 5_000), paired: true, sshHost: null, sshFallbackHost: null }],
+    repos: [],
     faults: faults(now),
     admin: { enabled: lane.enabled, acceptIncoming: lane.acceptIncoming, uiEnabled: true, configured: true, credentialPresent, credentialStale: false, credentialSealed: credentialPresent ? 'user' : null, credentialSetAtMs: credentialPresent ? now - 3600_000 : null, sshUser: 'example', sshKeyFingerprint: 'SHA256:EXAMPLEFINGERPRINTexamplefingerprint00000000', runTimeoutSec: 120, maxRunTimeoutSec: 900, ratePerMin: 20 },
     setup: { complete: scenario !== 'setup', identity: true, meshSecret: meshSecret.state, credential: credentialPresent, paired: true },
@@ -93,8 +93,7 @@ function status(): unknown {
     nowMs: now,
     self: {
       machine: identity.machine, role: identity.role, clockVetted: true, transport: [],
-      repos: { 'example-repo': { lastSyncOkMs: now - 30_000, lastCommit: '00000000', syncError: null } },
-      githubPushOkMs: { 'example-repo': now - 45_000 }, flags: [],
+      flags: [],
     },
     peers: [], alarms: [], health: { faults: faults(now), digestDate: '2026-01-01' },
   };

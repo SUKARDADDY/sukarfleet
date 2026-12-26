@@ -12,6 +12,34 @@ other. Anything else has to be read here first.
 
 ## [Unreleased]
 
+The next release is a minor one. The bytes of every message two machines exchange are unchanged, and
+0.1 and 0.2 machines pair and talk with this version, but the `/git/*` routes are gone.
+
+### Removed
+
+- **Git sync.** The daemon no longer syncs repositories between machines. It commits nothing, merges
+  nothing, serves no git over the mesh and pushes nothing to a remote. sukarfleet manages machines:
+  presence, commands, screenshots and the audit log. Repositories a machine was syncing stay where
+  they are, on the branch they were on. Read
+  [upgrading from 0.2](docs/OPERATIONS.md#upgrading-from-02-or-older) first if you used it.
+  - The MCP tools `fleet.sync_status` and `fleet.repo_add`. `fleet.pair_code` and `fleet.pair_redeem`
+    stay. Their audit entries are now called `pair-setup-requested` and `pair-setup-completed`.
+  - The `syncStale` field in `fleet.peers`, and `sync` in the access tools.
+  - The sync column in `sukarfleet-cli status`, and the repository lists in the console and the tray.
+  - The sync alarms. One that was active during the upgrade disappears without a "recovered" message.
+  - `scripts/fleet-guard.sh`, and `-Repo` in `Install-Sukarfleet.ps1`.
+
+### Changed
+
+- **Each machine checks its own audit log**, at start and every ten minutes. The check used to run
+  only as part of the sync, over a shared copy, so a machine that synced nothing never checked at all.
+  A log that already has a hole or unreadable bytes will say so after the upgrade.
+  `src/audit-baseline.ts` reads the machine's own log and takes no path any more.
+- **A config with sync settings still loads.** They do nothing, stay in the file, and the daemon names
+  the repositories it no longer syncs at each start.
+- **Adopting a per-user Windows node leaves its repositories alone.** The machine-wide installer used
+  to move them into the shared root, or give the service account write access to them.
+
 ### Security
 
 - **Excluded accounts can no longer read the mesh secret from the EasyTier RPC portal.** EasyTier

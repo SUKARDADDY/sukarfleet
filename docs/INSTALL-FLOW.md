@@ -17,7 +17,7 @@ plan, not with a line of code. Everything below cites them by number.
    install and the firewall rule, presented the way the console's setup screen presents it.
 3. Idempotent: a second run is a safe no-op that says so.
 4. Uninstaller from day one: `install/uninstall.sh` removes the units, the sudoers drop-in, the
-   credential, the EasyTier service and the config it installed, leaves the user's synced repos
+   credential, the EasyTier service and the config it installed, leaves the user's files
    alone, and says what it left. Its root half is a second password moment, accepted for uninstall
    only.
 5. Preflight checks with plain-language failures: no systemd user session, port 7710 busy, no
@@ -495,7 +495,7 @@ subnet, then `--reload`. **Neither:** print the manual line for the ports involv
 installer never enables a firewall that is not already running.
 
 **If the elevated stage never runs.** Nothing breaks and nothing is half-written. The daemon is up,
-`/health` answers, the console serves, and sync to nowhere is a no-op because there are no peers.
+`/health` answers, the console serves, and there are no peers to talk to yet.
 The Mesh card keeps reporting `pending` and keeps showing the exact command to run
 (`src/node.ts:834-841`, `ui/app.js:44`); the staged file sits at 0600 in the user's own state
 directory until it is adopted or removed, and `uninstall.sh` shreds it.
@@ -539,10 +539,10 @@ Mesh card says as much once the secret is installed: "Installed. To change the s
 stage again here and re-run the same sudo line." (`ui/app.js`, `clients/tray/src/console.js`).
 
 **An upgrade run** is the same command with a newer tag. Restart discipline here is not the
-installer's to invent: `docs/OPERATIONS.md` requires a graceful `systemctl --user stop` and a `git
-fsck` on every synced repo, because restarting mid-sync is what corrupted repositories on this fleet
-before. An upgrade run that finds configured repos prints that warning and asks for `--restart`
-rather than bouncing the daemon under a sync.
+installer's to invent. Versions up to 0.2 synced git repositories, and killing one in the middle of a
+git step is what corrupted repositories on this fleet before. An upgrade run that finds repositories in
+the config takes the running daemon for one of those, prints that warning and asks for `--restart`.
+`docs/OPERATIONS.md` has the steps.
 
 ## 5. Uninstall
 
@@ -560,8 +560,8 @@ it (`quickstart.sh:293-300`); `~/.local/bin/sukarfleet`, `~/.local/bin/sukarflee
 the staged mesh secret under `~/.local/state/sukarfleet/`, both shredded. **Root half:**
 `/etc/sudoers.d/sukarfleet-transport`, which the elevated script already knows how to do
 (`install-elevated.sh:70-78`); `easytier-fleet.service`, `/etc/easytier/`, `/opt/easytier/` and the
-firewall rules, but only the ones this installer created. **Deliberately leaves:** every synced
-repository; `~/.config/sukarfleet/config.json`, so a reinstall recovers identity and peers;
+firewall rules, but only the ones this installer created. **Deliberately leaves:** every
+repository on the machine; `~/.config/sukarfleet/config.json`, so a reinstall recovers identity and peers;
 `~/.ssh/id_sukarfleet_ed25519` and its public half; `~/.ssh/authorized_keys`, including marked peer
 lines; `~/.local/state/sukarfleet/known_hosts`. The last three stay because deleting them silently
 breaks the fleet's other machines.
